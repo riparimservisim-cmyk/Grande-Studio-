@@ -159,6 +159,9 @@ def clear_failed_login(client_ip: str) -> None:
 
 def prepare_clean_nails_asset() -> str | None:
     clean_path = os.path.join(STATIC_DIR, "thonjet_clean.png")
+    if os.path.exists(clean_path):
+        return "/static/thonjet_clean.png"
+
     candidates = [
         os.path.join(BASE_DIR, "thonjët.jpg"),
         os.path.join(BASE_DIR, "Thonjët.jpg"),
@@ -173,67 +176,25 @@ def prepare_clean_nails_asset() -> str | None:
 
     src_file = next((p for p in candidates if os.path.exists(p)), None)
     if not src_file:
-        return "/static/thonjet_clean.png" if os.path.exists(clean_path) else None
-
-    latest_m = max(os.path.getmtime(src_file), SCRIPT_MTIME)
-    if os.path.exists(clean_path) and os.path.getmtime(clean_path) >= latest_m:
-        return "/static/thonjet_clean.png"
+        return None
 
     if HAS_PIL:
         try:
             img = Image.open(src_file).convert("RGBA")
-            w, _ = img.size
-            pixels = list(img.getdata())
-
-            grande_pink = (242, 118, 224)
-            pure_white = (255, 255, 255)
-            subtext_y_start = int(img.size[1] * 0.72)
-
-            new_pixels = []
-            for idx, (r, g, b, _) in enumerate(pixels):
-                y = idx // w
-                if r >= 238 and g >= 238 and b >= 238:
-                    new_pixels.append((255, 255, 255, 0))
-                    continue
-
-                min_c = min(r, g, b)
-                if min_c >= 218:
-                    alpha = int(max(0, min(255, (238 - min_c) * (255 / 20))))
-                    new_pixels.append((255, 255, 255, alpha))
-                    continue
-
-                luma = 0.299 * r + 0.587 * g + 0.114 * b
-                strength = max(0.0, min(1.0, (238.0 - luma) / 145.0))
-                alpha = int(max(45, min(255, strength * 255)))
-
-                if y >= subtext_y_start and luma < 215:
-                    new_pixels.append((pure_white[0], pure_white[1], pure_white[2], max(210, alpha)))
-                else:
-                    is_pinkish = (b > r + 10) or (r > 155 and b > 125 and g < 185)
-                    if is_pinkish:
-                        nr = min(255, int(r * 0.45 + grande_pink[0] * 0.65))
-                        ng = min(255, int(g * 0.45 + grande_pink[1] * 0.65))
-                        nb = min(255, int(b * 0.45 + grande_pink[2] * 0.65))
-                    else:
-                        nr = int(grande_pink[0] * (0.65 + 0.35 * strength))
-                        ng = int(grande_pink[1] * (0.65 + 0.35 * strength))
-                        nb = int(grande_pink[2] * (0.65 + 0.35 * strength))
-                    new_pixels.append((min(255, nr), min(255, ng), min(255, nb), max(190, alpha)))
-
-            img.putdata(new_pixels)
-            bbox = img.getbbox()
-            if bbox:
-                img = img.crop(bbox)
-            img = img.filter(ImageFilter.SHARPEN)
+            img.thumbnail((320, 320), Image.Resampling.LANCZOS)
             img.save(clean_path, "PNG")
             return "/static/thonjet_clean.png"
         except Exception:
             pass
 
     fallback_static = os.path.join(STATIC_DIR, "thonjet_source.jpg")
-    with open(src_file, "rb") as f_in, open(fallback_static, "wb") as f_out:
-        f_out.write(f_in.read())
-    return "/static/thonjet_source.jpg"
+    try:
+        if not os.path.exists(fallback_static):
+            with open(src_file, "rb") as f_in, open(fallback_static, "wb") as f_out:
+                f_out.write(f_in.read())
+        return "/static/thonjet_source.jpg"
+    except Exception:
+        return None
 
 
 def prepare_ig_avatar_asset() -> str | None:
@@ -350,7 +311,20 @@ def get_db():
     return conn
 
 
-def init_db():
+_DB_INITIALIZED = False
+_DB_INIT_LOCK = threading.Lock()
+
+def init_db(force: bool = False):
+    global _DB_INITIALIZED
+    if _DB_INITIALIZED and not force:
+        return
+    with _DB_INIT_LOCK:
+        if _DB_INITIALIZED and not force:
+            return
+        _run_init_db_schema()
+        _DB_INITIALIZED = True
+
+def _run_init_db_schema():
     conn = get_db()
     cur = conn.cursor()
 
@@ -1816,7 +1790,7 @@ def render_iphone_shell(
             }};
             es.onerror = () => {{
               es.close();
-              setTimeout(connectRealtimeEventStream, 2500);
+              setTimeout(connectRealtimeEventStream, 5000);
             }};
           }} catch (e) {{}}
         }}
@@ -1833,10 +1807,7 @@ def render_iphone_shell(
             updateNotifStatusUI('🚫 Njoftimet e bllokuara në telefon', false);
             return;
           }}
-          // Aktivizim i menjëhershëm automatik sapo hapet programi për herë të parë në pajisje
-          markDeviceNotifSetupDone();
           updateNotifStatusUI('🔔 Njoftimet & Zëri Aktive', true);
-          autoEnableNotificationsAndPush('', true);
         }}
 
         if ('serviceWorker' in navigator) {{
@@ -1886,8 +1857,9 @@ def render_iphone_shell(
 
         document.addEventListener('pointerdown', function() {{
           unlockAudioContext();
-          if (Notification.permission === 'default') {{
-            autoEnableNotificationsAndPush('', true);
+          if (Notification.permission === 'default' && !isDeviceNotifAlreadySetup()) {{
+            markDeviceNotifSetupDone();
+            autoEnableNotificationsAndPush('', false);
           }} else if (Notification.permission === 'granted') {{
             markDeviceNotifSetupDone();
             updateNotifStatusUI('🔔 Njoftimet & Zëri Aktive', true);
@@ -2413,9 +2385,8 @@ def index():
     if session.get("admin_logged_in"):
         return redirect(url_for("admin_panel"))
 
-    prepare_clean_nails_asset()
-    prepare_ig_avatar_asset()
-    prepare_app_icons()
+    if not (os.path.exists(os.path.join(STATIC_DIR, "icon-192.png")) and os.path.exists(os.path.join(STATIC_DIR, "icon-512.png"))):
+        prepare_app_icons()
     banner_art_html = get_banner_artwork_html()
     ig_nav_html = get_ig_nav_button_html()
     settings = get_salon_settings()
@@ -3143,7 +3114,7 @@ def index():
               }});
             }}
           }} catch (e) {{}}
-        }}, 3000);
+        }}, 8000);
 
         loadSlots();
       </script>
@@ -4059,7 +4030,7 @@ def admin_panel():
               }}
             }}
           }} catch (e) {{}}
-        }}, 3000);
+        }}, 8000);
       </script>
     """
     return render_iphone_shell("Paneli i Adminit — Grande Studio", inner, role_tag="admin")

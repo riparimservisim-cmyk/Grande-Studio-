@@ -3,7 +3,7 @@ services:
     name: grande-studio
     runtime: python
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn --worker-class gthread --threads 8 --workers 1 app:app
+    startCommand: gunicorn --worker-class gthread --threads 4 --workers 1 --timeout 120 --keep-alive 5 app:app
     envVars:
       - key: SECRET_KEY
         generateValue: true
