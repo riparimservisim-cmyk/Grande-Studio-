@@ -199,6 +199,9 @@ def prepare_clean_nails_asset() -> str | None:
 
 def prepare_ig_avatar_asset() -> str | None:
     clean_path = os.path.join(STATIC_DIR, "ig_avatar_clean.png")
+    if os.path.exists(clean_path):
+        return "/static/ig_avatar_clean.png"
+
     candidates = [
         os.path.join(BASE_DIR, "896023468_18110131619343947_7234878166828640368_n.jpg"),
         os.path.join(BASE_DIR, "ig_profile.jpg"),
@@ -211,11 +214,7 @@ def prepare_ig_avatar_asset() -> str | None:
 
     src_file = next((p for p in candidates if os.path.exists(p)), None)
     if not src_file:
-        return "/static/ig_avatar_clean.png" if os.path.exists(clean_path) else None
-
-    latest_m = max(os.path.getmtime(src_file), SCRIPT_MTIME)
-    if os.path.exists(clean_path) and os.path.getmtime(clean_path) >= latest_m:
-        return "/static/ig_avatar_clean.png"
+        return None
 
     if HAS_PIL:
         try:
@@ -224,24 +223,21 @@ def prepare_ig_avatar_asset() -> str | None:
             side = min(w, h)
             left = (w - side) // 2
             top = (h - side) // 2
-            size = 200
-            square = img.crop((left, top, left + side, top + side)).resize((size, size), Image.Resampling.LANCZOS)
-
-            mask = Image.new("L", (size, size), 0)
-            draw = ImageDraw.Draw(mask)
-            draw.ellipse((2, 2, size - 2, size - 2), fill=255)
-
-            out = Image.new("RGBA", (size, size), (0, 0, 0, 0))
-            out.paste(square, (0, 0), mask)
-            out.save(clean_path, "PNG")
+            size = 160
+            square = img.crop((left, top, left + side, top + side)).resize((size, size), Image.Resampling.BILINEAR)
+            square.save(clean_path, "PNG")
             return "/static/ig_avatar_clean.png"
         except Exception:
             pass
 
     fallback_static = os.path.join(STATIC_DIR, "ig_avatar_source.jpg")
-    with open(src_file, "rb") as f_in, open(fallback_static, "wb") as f_out:
-        f_out.write(f_in.read())
-    return "/static/ig_avatar_source.jpg"
+    try:
+        if not os.path.exists(fallback_static):
+            with open(src_file, "rb") as f_in, open(fallback_static, "wb") as f_out:
+                f_out.write(f_in.read())
+        return "/static/ig_avatar_source.jpg"
+    except Exception:
+        return None
 
 
 def prepare_app_icons() -> None:
@@ -499,20 +495,39 @@ def send_client_password_reset_notification(client_row: sqlite3.Row, reset_url: 
     return f"Instagram (@{ig_handle})", ig_dm_url
 
 
+_SETTINGS_CACHE = {"ts": 0.0, "data": None}
+_ADMIN_CACHE = {"ts": 0.0, "data": None}
+
+def invalidate_runtime_caches():
+    _SETTINGS_CACHE["ts"] = 0.0
+    _ADMIN_CACHE["ts"] = 0.0
+
 def get_salon_settings() -> dict:
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM salon_settings WHERE id = 1")
-    row = cur.fetchone()
-    conn.close()
-    if row:
-        return dict(row)
-    return {
-        "work_start": WORK_START,
-        "work_end": WORK_END,
-        "slot_step_min": SLOT_STEP_MIN,
-        "hygiene_note": "Veglat e thonjve, qerpikëve dhe vetullave sterilizohen pas çdo klienteje.",
-    }
+    now = time.time()
+    if _SETTINGS_CACHE["data"] is not None and (now - _SETTINGS_CACHE["ts"]) < 3.0:
+        return _SETTINGS_CACHE["data"]
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM salon_settings WHERE id = 1")
+        row = cur.fetchone()
+        conn.close()
+        res = dict(row) if row else {
+            "work_start": WORK_START,
+            "work_end": WORK_END,
+            "slot_step_min": SLOT_STEP_MIN,
+            "hygiene_note": "Veglat e thonjve, qerpikëve dhe vetullave sterilizohen pas çdo klienteje.",
+        }
+    except Exception:
+        res = {
+            "work_start": WORK_START,
+            "work_end": WORK_END,
+            "slot_step_min": SLOT_STEP_MIN,
+            "hygiene_note": "Veglat e thonjve, qerpikëve dhe vetullave sterilizohen pas çdo klienteje.",
+        }
+    _SETTINGS_CACHE["data"] = res
+    _SETTINGS_CACHE["ts"] = now
+    return res
 
 
 def dispatch_web_push(subs: list[sqlite3.Row], payload_dict: dict) -> None:
@@ -637,11 +652,20 @@ def send_push_to_client(
 
 
 def get_admin_account():
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("SELECT * FROM admin_account WHERE id = 1")
-    acc = cur.fetchone()
-    conn.close()
+    now = time.time()
+    if _ADMIN_CACHE["data"] is not None and (now - _ADMIN_CACHE["ts"]) < 3.0:
+        return _ADMIN_CACHE["data"]
+    try:
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT * FROM admin_account WHERE id = 1")
+        row = cur.fetchone()
+        conn.close()
+        acc = dict(row) if row else None
+    except Exception:
+        acc = None
+    _ADMIN_CACHE["data"] = acc
+    _ADMIN_CACHE["ts"] = now
     return acc
 
 
@@ -1823,7 +1847,7 @@ def render_iphone_shell(
             }}
           }});
 
-          document.addEventListener('visibilitychange', () => {{
+          document.addEventListener('visibilitychange', async () => {{
             if (!document.hidden) {{
               unlockAudioContext();
               if (Notification.permission === 'granted') {{
@@ -1832,6 +1856,47 @@ def render_iphone_shell(
                 syncPushSubscriptionOnly();
               }}
               connectRealtimeEventStream();
+              try {{
+                if (CURRENT_ROLE === 'admin') {{
+                  const r = await fetch('/api/admin/new-bookings');
+                  if (r.ok) {{
+                    const d = await r.json();
+                    if (d.bookings && d.bookings.length > 0) {{
+                      const newest = d.bookings[0];
+                      if (newest.id > lastKnownMaxId) {{
+                        lastKnownMaxId = newest.id;
+                        handleIncomingRealtimePayload({{
+                          type: 'new_booking',
+                          appt_id: newest.id,
+                          status: newest.status,
+                          title: `🔔 Kërkesë për Termin: ${{newest.client_name}}`,
+                          body: `${{newest.client_name}} (${{newest.client_phone}}) • ${{newest.service_name}} — ${{newest.appt_date}} në ${{newest.start_time}}`,
+                          url: '/admin'
+                        }});
+                      }}
+                    }}
+                  }}
+                }} else {{
+                  const c = (PUSH_CLIENT_CONTACT || localStorage.getItem('gs_client_contact') || '').trim();
+                  if (c) {{
+                    const r = await fetch(`/api/client/status-updates?contact=${{encodeURIComponent(c)}}`);
+                    if (r.ok) {{
+                      const d = await r.json();
+                      if (d.updates && d.updates.length > 0) {{
+                        const u = d.updates[0];
+                        handleIncomingRealtimePayload({{
+                          type: 'status_update',
+                          appt_id: u.id,
+                          status: u.status,
+                          title: u.status === 'Konfirmuar' ? '✅ TERMINI U KONFIRMUA!' : '❌ TERMINI U ANULUA',
+                          body: `Trajtimi: ${{u.service_name || 'Trajtim'}} • Data: ${{u.appt_date}} në ora ${{u.start_time}}`,
+                          url: '/'
+                        }});
+                      }}
+                    }}
+                  }}
+                }}
+              }} catch (e) {{}}
             }}
           }});
         }}
@@ -1879,6 +1944,10 @@ def apply_security_headers(response):
     response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
     return response
 
+
+@app.route("/health")
+def health_check():
+    return Response("OK", status=200, mimetype="text/plain")
 
 @app.route("/robots.txt")
 def robots_txt():
@@ -3114,7 +3183,7 @@ def index():
               }});
             }}
           }} catch (e) {{}}
-        }}, 8000);
+        }}, 4000);
 
         loadSlots();
       </script>
@@ -4030,7 +4099,7 @@ def admin_panel():
               }}
             }}
           }} catch (e) {{}}
-        }}, 8000);
+        }}, 4000);
       </script>
     """
     return render_iphone_shell("Paneli i Adminit — Grande Studio", inner, role_tag="admin")
