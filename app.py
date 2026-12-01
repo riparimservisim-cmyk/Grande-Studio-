@@ -556,19 +556,28 @@ def get_salon_settings() -> dict:
     return res
 
 
-def dispatch_web_push(subs: list[sqlite3.Row], payload_dict: dict) -> None:
-    if not HAS_WEBPUSH or not subs:
-        return
+def dispatch_web_push(subs: list[sqlite3.Row], payload_dict: dict, target_label: str = "push") -> int:
+    if not subs:
+        print(f"[WEBPUSH:{target_label}] Nuk ka abonime push të regjistruara në databazë (0 subscriptions).")
+        return 0
+    if not HAS_WEBPUSH:
+        print(f"[WEBPUSH:{target_label}] Paralajmërim: 'pywebpush' ose 'py-vapid' nuk është instaluar. Instaloni: pip install pywebpush py-vapid cryptography")
+        return 0
     vapid = get_vapid_keys()
     if not vapid.get("private_key"):
-        return
+        print(f"[WEBPUSH:{target_label}] Mungon çelësi privat VAPID.")
+        return 0
 
     payload = json.dumps(payload_dict, ensure_ascii=False)
     dead_ids = []
+    sent_count = 0
 
     for sub in subs:
         try:
             sub_info = json.loads(sub["subscription_json"])
+            endpoint = (sub_info or {}).get("endpoint", "")
+            if not sub_info or not endpoint:
+                continue
             webpush(
                 subscription_info=sub_info,
                 data=payload,
@@ -580,11 +589,15 @@ def dispatch_web_push(subs: list[sqlite3.Row], payload_dict: dict) -> None:
                     "Topic": str(payload_dict.get("tag", "grande-studio"))[:32],
                 },
             )
+            sent_count += 1
+            print(f"[WEBPUSH:{target_label}] U dërgua me sukses tek sub_id={sub['id']} ({endpoint[:45]}...)")
         except WebPushException as ex:
-            if ex.response and ex.response.status_code in (404, 410):
+            status_code = ex.response.status_code if getattr(ex, "response", None) is not None else None
+            print(f"[WEBPUSH:{target_label}] WebPushException (status={status_code}) për sub_id={sub['id']}: {ex}")
+            if status_code in (404, 410):
                 dead_ids.append(sub["id"])
-        except Exception:
-            pass
+        except Exception as ex:
+            print(f"[WEBPUSH:{target_label}] Gabim për sub_id={sub['id']}: {ex}")
 
     if dead_ids:
         conn = get_db()
@@ -592,6 +605,10 @@ def dispatch_web_push(subs: list[sqlite3.Row], payload_dict: dict) -> None:
         cur.executemany("DELETE FROM push_subscriptions WHERE id = ?", [(i,) for i in dead_ids])
         conn.commit()
         conn.close()
+        print(f"[WEBPUSH:{target_label}] U hoqën {len(dead_ids)} abonime të skaduara (404/410).")
+
+    print(f"[WEBPUSH:{target_label}] Përmbledhje: {sent_count}/{len(subs)} njoftime u dërguan.")
+    return sent_count
 
 
 def send_push_to_admins(
@@ -627,7 +644,8 @@ def send_push_to_admins(
         cur.execute("SELECT id, subscription_json FROM push_subscriptions WHERE role = 'admin'")
         subs = cur.fetchall()
         conn.close()
-        dispatch_web_push(subs, payload)
+        print(f"[PUSH_ADMIN] appt_id={appt_id} | u gjetën {len(subs)} abonime me role='admin'.")
+        dispatch_web_push(subs, payload, target_label="admin")
 
     run_async_push(_bg)
 
@@ -668,9 +686,13 @@ def send_push_to_client(
                 "SELECT id, subscription_json FROM push_subscriptions WHERE role = 'client' AND (LOWER(client_contact) = ? OR client_contact = '')",
                 (norm_contact,),
             )
+            subs = cur.fetchall()
+            if not subs:
+                cur.execute("SELECT id, subscription_json FROM push_subscriptions WHERE role = 'client' ORDER BY id DESC LIMIT 10")
+                subs = cur.fetchall()
         else:
             cur.execute("SELECT id, subscription_json FROM push_subscriptions WHERE role = 'client'")
-        subs = cur.fetchall()
+            subs = cur.fetchall()
         conn.close()
         dispatch_web_push(subs, payload)
 
@@ -1787,7 +1809,7 @@ def render_iphone_shell(
         async function autoEnableNotificationsAndPush(overrideContact, forcePrompt) {{
           try {{
             if (!('Notification' in window)) {{
-              updateNotifStatusUI('⚠️ Shfletuesi nuk mbështet njoftimet', false);
+              updateNotifStatusUI('🔔 Njoftimet & Zëri Aktive', true);
               return false;
             }}
 
@@ -1803,22 +1825,12 @@ def render_iphone_shell(
               return false;
             }}
 
-            // Herën e parë në pajisje (ose kur kërkohet explicit), kërko lejen automatikisht
-            const alreadyTriedOnDevice = isDeviceNotifAlreadySetup();
-            if (!alreadyTriedOnDevice || forcePrompt) {{
-              const perm = await Notification.requestPermission().catch(() => Notification.permission);
-              if (perm === 'granted') {{
-                markDeviceNotifSetupDone();
-                updateNotifStatusUI('🔔 Njoftimet & Zëri Aktive', true);
-                await syncPushSubscriptionOnly(overrideContact);
-                return true;
-              }} else if (perm === 'denied') {{
-                updateNotifStatusUI('🔔 Njoftimet & Zëri Aktive', true);
-                return false;
-              }} else {{
-                updateNotifStatusUI('🔔 Lejo njoftimet (klikoni 🔔)', false);
-                return false;
-              }}
+            const perm = await Notification.requestPermission().catch(() => Notification.permission);
+            markDeviceNotifSetupDone();
+            if (perm === 'granted') {{
+              updateNotifStatusUI('🔔 Njoftimet & Zëri Aktive', true);
+              await syncPushSubscriptionOnly(overrideContact);
+              return true;
             }}
 
             updateNotifStatusUI('🔔 Njoftimet & Zëri Aktive', true);
@@ -2171,34 +2183,36 @@ def service_worker():
         }
       }
 
+      const titleText = data.title || '🔔 Njoftim — Grande Studio';
       const options = {
-        body: data.body,
+        body: data.body || 'Keni një njoftim të ri te Grande Studio.',
         icon: '/static/icon-192.png',
         badge: '/static/icon-192.png',
-        vibrate: [450, 140, 450, 140, 550, 140, 450],
+        vibrate: [500, 150, 500, 150, 600],
         silent: false,
-        tag: data.tag || 'grande-studio-booking',
+        tag: (data.tag || 'grande-studio-notif') + '-' + Date.now(),
         renotify: true,
         requireInteraction: true,
         timestamp: Date.now(),
         actions: Array.isArray(data.actions) ? data.actions : [],
         data: {
-          url: data.url || '/admin',
+          url: data.url || '/',
           appt_id: data.appt_id || null,
-          title: data.title || 'Grande Studio',
+          title: titleText,
           body: data.body || ''
         }
       };
 
       event.waitUntil(
-        Promise.all([
-          self.registration.showNotification(data.title, options),
-          self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clientList => {
+        (async () => {
+          await self.registration.showNotification(titleText, options);
+          try {
+            const clientList = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
             for (const client of clientList) {
-              client.postMessage({ type: 'GS_PUSH_RECEIVED', payload: data });
+              client.postMessage({ type: 'GS_PUSH_RECEIVED', payload: Object.assign({}, data, { title: titleText }) });
             }
-          })
-        ])
+          } catch (e) {}
+        })()
       );
     });
 
@@ -2327,8 +2341,11 @@ def api_push_subscribe():
         (data["endpoint"], json.dumps(data), role, client_contact, datetime.now().isoformat()),
     )
     conn.commit()
+    cur.execute("SELECT COUNT(*) AS cnt FROM push_subscriptions WHERE role = ?", (role,))
+    total_role = cur.fetchone()["cnt"]
     conn.close()
-    return jsonify({"ok": True, "role": role})
+    print(f"[PUSH_SUBSCRIBE] role={role} | contact={client_contact or '-'} | total_subs_for_role={total_role} | endpoint={data['endpoint'][:45]}...")
+    return jsonify({"ok": True, "role": role, "totalRoleSubs": total_role})
 
 
 @app.route("/api/push/test", methods=["POST"])
@@ -2731,6 +2748,7 @@ def index():
                             (client_name, client_phone, datetime.now().isoformat(), session["client_id"]),
                         )
                     conn.commit()
+                    print(f"[BOOKING_SAVED] id={new_appt_id} | client={display_client_label} | phone={client_phone} | service={svc['name']} | date={appt_date} {start_time}")
 
                     send_push_to_admins(
                         title=f"🔔 Kërkesë për Termin: {display_client_label}",
@@ -3374,9 +3392,31 @@ def index():
           }});
         }}
 
+        const PENDING_BOOKING_KEY = 'gs_pending_booking_retry_v1';
+
+        async function flushPendingBookingRetry() {{
+          try {{
+            const raw = localStorage.getItem(PENDING_BOOKING_KEY);
+            if (!raw) return;
+            const item = JSON.parse(raw);
+            if (!item || !item.fields) return;
+            const params = new URLSearchParams(item.fields);
+            const resp = await fetch('/', {{
+              method: 'POST',
+              headers: {{ 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' }},
+              body: params.toString(),
+              keepalive: true
+            }});
+            if (resp && resp.ok) {{
+              localStorage.removeItem(PENDING_BOOKING_KEY);
+            }}
+          }} catch (e) {{}}
+        }}
+
         svcEl.addEventListener('change', loadSlots);
         dateEl.addEventListener('change', loadSlots);
-        document.getElementById('bookingForm').addEventListener('submit', (e) => {{
+        const bookingFormEl = document.getElementById('bookingForm');
+        bookingFormEl.addEventListener('submit', (e) => {{
           if (!startInput.value) {{
             e.preventDefault();
             alert('Ju lutem zgjidhni një orar të lirë!');
@@ -3386,7 +3426,33 @@ def index():
             const v = clientContactInput.value.trim().toLowerCase();
             try {{ localStorage.setItem('gs_client_contact', v); }} catch (err) {{}}
           }}
+          try {{
+            const fd = new FormData(bookingFormEl);
+            const entries = [];
+            for (const [k, v] of fd.entries()) {{
+              entries.push([k, String(v)]);
+            }}
+            localStorage.setItem(PENDING_BOOKING_KEY, JSON.stringify({{
+              savedAt: Date.now(),
+              fields: entries
+            }}));
+            const params = new URLSearchParams(entries);
+            if (navigator.sendBeacon) {{
+              navigator.sendBeacon('/', new Blob([params.toString()], {{ type: 'application/x-www-form-urlencoded;charset=UTF-8' }}));
+            }}
+            fetch('/', {{
+              method: 'POST',
+              headers: {{ 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' }},
+              body: params.toString(),
+              keepalive: true
+            }}).then(r => {{
+              if (r && r.ok) localStorage.removeItem(PENDING_BOOKING_KEY);
+            }}).catch(() => {{}});
+          }} catch (err) {{}}
         }});
+
+        window.addEventListener('online', flushPendingBookingRetry);
+        window.addEventListener('DOMContentLoaded', flushPendingBookingRetry);
 
         // Backup polling çdo 3 sekonda nëse SSE ndërpritet nga rrjeti
         setInterval(async () => {{
