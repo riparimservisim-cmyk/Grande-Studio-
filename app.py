@@ -1,18 +1,20 @@
 import base64
 import json
 import os
+import queue
 import random
 import secrets
 import smtplib
 import sqlite3
 import string
 import struct
+import threading
 import time
 import zlib
 from datetime import datetime, timedelta
 from email.message import EmailMessage
 from functools import wraps
-from flask import Flask, request, redirect, url_for, session, Response, jsonify, send_from_directory
+from flask import Flask, request, redirect, url_for, session, Response, jsonify, send_from_directory, stream_with_context
 from werkzeug.security import generate_password_hash, check_password_hash
 
 try:
@@ -62,6 +64,45 @@ SMTP_FROM = os.environ.get("SMTP_FROM", SMTP_USER or "noreply@grandestudio.local
 FAILED_LOGIN_TRACKER: dict[str, list[float]] = {}
 MAX_FAILED_ATTEMPTS = 5
 LOCK_WINDOW_SECONDS = 300
+
+# ==============================================================================
+# REAL-TIME SSE BROKER (Dërgim i menjëhershëm < 0.2s Admin <-> Klient)
+# ==============================================================================
+SSE_LOCK = threading.Lock()
+ADMIN_SSE_SUBSCRIBERS: list[queue.Queue] = []
+CLIENT_SSE_SUBSCRIBERS: dict[str, list[queue.Queue]] = {}
+
+
+def publish_realtime_event(target_role: str, payload: dict, client_contact: str = "") -> None:
+    """Dërgon ngjarjen në kohë reale tek të gjitha pajisjet e lidhura (Admin ose Klient)."""
+    msg = json.dumps(payload, ensure_ascii=False)
+    with SSE_LOCK:
+        if target_role == "admin":
+            dead = []
+            for q in ADMIN_SSE_SUBSCRIBERS:
+                try:
+                    q.put_nowait(msg)
+                except Exception:
+                    dead.append(q)
+            for q in dead:
+                if q in ADMIN_SSE_SUBSCRIBERS:
+                    ADMIN_SSE_SUBSCRIBERS.remove(q)
+        else:
+            norm = (client_contact or "").strip().lower()
+            targets = list(CLIENT_SSE_SUBSCRIBERS.get(norm, []))
+            if "" in CLIENT_SSE_SUBSCRIBERS and norm != "":
+                targets.extend(CLIENT_SSE_SUBSCRIBERS[""])
+            for q in targets:
+                try:
+                    q.put_nowait(msg)
+                except Exception:
+                    pass
+
+
+def run_async_push(fn, *args, **kwargs) -> None:
+    """Ekzekuton Web Push në sfond që përgjigjja HTTP të jetë e menjëhershme."""
+    t = threading.Thread(target=fn, args=args, kwargs=kwargs, daemon=True)
+    t.start()
 
 
 def get_vapid_keys() -> dict:
@@ -302,8 +343,9 @@ def prepare_app_icons() -> None:
 
 
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=15)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
@@ -476,12 +518,10 @@ def send_client_password_reset_notification(client_row: sqlite3.Row, reset_url: 
                     server.send_message(msg)
             except Exception as exc:
                 print(f"[CLIENT EMAIL RESET] Gabim SMTP: {exc}")
-        print(f"\n[GRANDE STUDIO - CLIENT EMAIL RESET] Për: {c_val} | Linku: {reset_url}\n")
         return f"Email ({c_val})", f"mailto:{c_val}?subject=Grande%20Studio%20-%20Sheno%20passwordin%20e%20ri&body={msg_text.replace(chr(10), '%0A')}"
 
     ig_handle = c_val.lstrip("@")
     ig_dm_url = f"https://www.instagram.com/{ig_handle}/"
-    print(f"\n[GRANDE STUDIO - CLIENT INSTAGRAM RESET] Për: @{ig_handle} | Linku: {reset_url}\n")
     return f"Instagram (@{ig_handle})", ig_dm_url
 
 
@@ -539,53 +579,87 @@ def dispatch_web_push(subs: list[sqlite3.Row], payload_dict: dict) -> None:
         conn.close()
 
 
-def send_push_to_admins(title: str, body: str, url: str = "/admin", appt_id: int | None = None) -> None:
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute("SELECT id, subscription_json FROM push_subscriptions WHERE role = 'admin'")
-    subs = cur.fetchall()
-    conn.close()
-
-    actions = []
-    if appt_id:
-        actions = [
-            {"action": "confirm_appt", "title": "✅ Konfirmo"},
-            {"action": "cancel_appt", "title": "❌ Anulo"},
-        ]
-
-    dispatch_web_push(subs, {
+def send_push_to_admins(
+    title: str,
+    body: str,
+    url: str = "/admin",
+    appt_id: int | None = None,
+    extra_data: dict | None = None,
+) -> None:
+    payload = {
+        "type": "new_booking",
         "title": title,
         "body": body,
         "url": url,
         "appt_id": appt_id,
         "tag": f"grande-studio-admin-{appt_id or 'alert'}",
-        "actions": actions,
+        "actions": [
+            {"action": "confirm_appt", "title": "✅ Konfirmo"},
+            {"action": "cancel_appt", "title": "❌ Anulo"},
+        ] if appt_id else [],
         "timestamp": datetime.now().isoformat(),
-    })
+    }
+    if extra_data:
+        payload.update(extra_data)
+
+    # 1. Dërgim i menjëhershëm (< 0.1s) përmes SSE tek pajisjet e hapura të adminit
+    publish_realtime_event("admin", payload)
+
+    # 2. Dërgim në sfond përmes Web Push (për lock screen / kur është mbyllur)
+    def _bg():
+        conn = get_db()
+        cur = conn.cursor()
+        cur.execute("SELECT id, subscription_json FROM push_subscriptions WHERE role = 'admin'")
+        subs = cur.fetchall()
+        conn.close()
+        dispatch_web_push(subs, payload)
+
+    run_async_push(_bg)
 
 
-def send_push_to_client(client_contact: str, title: str, body: str, url: str = "/", appt_id: int | None = None) -> None:
-    conn = get_db()
-    cur = conn.cursor()
-    if client_contact:
-        cur.execute(
-            "SELECT id, subscription_json FROM push_subscriptions WHERE role = 'client' AND (client_contact = ? OR client_contact = '')",
-            (client_contact.strip().lower(),),
-        )
-    else:
-        cur.execute("SELECT id, subscription_json FROM push_subscriptions WHERE role = 'client'")
-    subs = cur.fetchall()
-    conn.close()
-
-    dispatch_web_push(subs, {
+def send_push_to_client(
+    client_contact: str,
+    title: str,
+    body: str,
+    url: str = "/",
+    appt_id: int | None = None,
+    status_val: str = "",
+    extra_data: dict | None = None,
+) -> None:
+    norm_contact = (client_contact or "").strip().lower()
+    payload = {
+        "type": "status_update",
         "title": title,
         "body": body,
         "url": url,
         "appt_id": appt_id,
+        "status": status_val,
         "tag": f"grande-studio-client-{appt_id or 'alert'}",
         "actions": [],
         "timestamp": datetime.now().isoformat(),
-    })
+    }
+    if extra_data:
+        payload.update(extra_data)
+
+    # 1. Dërgim i menjëhershëm (< 0.1s) përmes SSE tek klienti
+    publish_realtime_event("client", payload, client_contact=norm_contact)
+
+    # 2. Dërgim në sfond përmes Web Push (për lock screen / sfond)
+    def _bg():
+        conn = get_db()
+        cur = conn.cursor()
+        if norm_contact:
+            cur.execute(
+                "SELECT id, subscription_json FROM push_subscriptions WHERE role = 'client' AND (LOWER(client_contact) = ? OR client_contact = '')",
+                (norm_contact,),
+            )
+        else:
+            cur.execute("SELECT id, subscription_json FROM push_subscriptions WHERE role = 'client'")
+        subs = cur.fetchall()
+        conn.close()
+        dispatch_web_push(subs, payload)
+
+    run_async_push(_bg)
 
 
 def get_admin_account():
@@ -1308,6 +1382,25 @@ BASE_STYLE = """
     gap: 8px;
   }
 
+  .notif-status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 9px;
+    border-radius: 999px;
+    font-size: 0.72rem;
+    font-weight: 800;
+    background: #dcfce7;
+    color: #166534;
+    border: 1px solid #86efac;
+  }
+
+  .notif-status-pill.warn {
+    background: #fef3c7;
+    color: #92400e;
+    border-color: #fcd34d;
+  }
+
   table { width: 100%; border-collapse: collapse; font-size: 0.76rem; }
   th, td { padding: 7px 5px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
   th { color: var(--vishnje); font-size: 0.7rem; text-transform: uppercase; }
@@ -1464,6 +1557,7 @@ def render_iphone_shell(
         const CURRENT_ROLE = '{role_tag}';
         const PUSH_SUB_ROLE = '{push_role}';
         const PUSH_CLIENT_CONTACT = '{safe_client_contact}';
+        const SEEN_EVENT_IDS = new Set();
 
         function unlockAudioContext() {{
           try {{
@@ -1482,11 +1576,11 @@ def render_iphone_shell(
             unlockAudioContext();
             const ctx = window.__gsAudioCtx || new (window.AudioContext || window.webkitAudioContext)();
             const chimeSeq = [
-              {{ freq: 659.25, start: 0.00, dur: 0.18 }},
-              {{ freq: 880.00, start: 0.16, dur: 0.20 }},
-              {{ freq: 1174.66, start: 0.34, dur: 0.34 }},
-              {{ freq: 880.00, start: 0.64, dur: 0.18 }},
-              {{ freq: 1174.66, start: 0.80, dur: 0.42 }}
+              {{ freq: 659.25, start: 0.00, dur: 0.16 }},
+              {{ freq: 880.00, start: 0.15, dur: 0.18 }},
+              {{ freq: 1174.66, start: 0.31, dur: 0.30 }},
+              {{ freq: 880.00, start: 0.58, dur: 0.16 }},
+              {{ freq: 1174.66, start: 0.72, dur: 0.38 }}
             ];
             chimeSeq.forEach((n) => {{
               const osc = ctx.createOscillator();
@@ -1495,7 +1589,7 @@ def render_iphone_shell(
               const t0 = ctx.currentTime + n.start;
               osc.frequency.setValueAtTime(n.freq, t0);
               gain.gain.setValueAtTime(0.001, t0);
-              gain.gain.exponentialRampToValueAtTime(0.65, t0 + 0.025);
+              gain.gain.exponentialRampToValueAtTime(0.75, t0 + 0.02);
               gain.gain.exponentialRampToValueAtTime(0.001, t0 + n.dur);
               osc.connect(gain);
               gain.connect(ctx.destination);
@@ -1513,6 +1607,34 @@ def render_iphone_shell(
             }}
           }} catch (e) {{}}
           playAutoAlertSound();
+        }}
+
+        async function showSystemBannerFromPage(titleText, bodyText, tagName, urlTarget) {{
+          try {{
+            if ('Notification' in window && Notification.permission === 'granted') {{
+              if ('serviceWorker' in navigator) {{
+                const reg = await navigator.serviceWorker.ready;
+                if (reg && reg.showNotification) {{
+                  await reg.showNotification(titleText, {{
+                    body: bodyText,
+                    icon: '/static/icon-192.png',
+                    badge: '/static/icon-192.png',
+                    vibrate: [450, 140, 450, 140, 550],
+                    silent: false,
+                    tag: tagName || ('gs-' + Date.now()),
+                    renotify: true,
+                    requireInteraction: true,
+                    data: {{ url: urlTarget || '/' }}
+                  }});
+                  return;
+                }}
+              }}
+              new Notification(titleText, {{
+                body: bodyText,
+                icon: '/static/icon-192.png'
+              }});
+            }}
+          }} catch (e) {{}}
         }}
 
         function showInAppLockBanner(titleText, bodyText, apptId, isAdminToast) {{
@@ -1555,12 +1677,33 @@ def render_iphone_shell(
           return outputArray;
         }}
 
-        async function autoEnableNotificationsAndPush(overrideContact) {{
+        function updateNotifStatusUI(stateTxt, isOk) {{
+          const pill = document.getElementById('notifStatusPill');
+          if (pill) {{
+            pill.textContent = stateTxt;
+            pill.classList.toggle('warn', !isOk);
+          }}
+        }}
+
+        const DEVICE_NOTIF_KEY = 'gs_device_notif_done_v1';
+
+        function isDeviceNotifAlreadySetup() {{
           try {{
-            if ('Notification' in window && Notification.permission === 'default') {{
-              await Notification.requestPermission().catch(() => {{}});
-            }}
-            if ('Notification' in window && Notification.permission === 'granted' && 'serviceWorker' in navigator && 'PushManager' in window) {{
+            return localStorage.getItem(DEVICE_NOTIF_KEY) === '1';
+          }} catch (e) {{
+            return false;
+          }}
+        }}
+
+        function markDeviceNotifSetupDone() {{
+          try {{
+            localStorage.setItem(DEVICE_NOTIF_KEY, '1');
+          }} catch (e) {{}}
+        }}
+
+        async function syncPushSubscriptionOnly(overrideContact) {{
+          try {{
+            if ('serviceWorker' in navigator && 'PushManager' in window) {{
               const reg = await navigator.serviceWorker.ready;
               const keyRes = await fetch('/api/push/public-key');
               const keyData = await keyRes.json();
@@ -1583,33 +1726,148 @@ def render_iphone_shell(
           }} catch (e) {{}}
         }}
 
+        async function autoEnableNotificationsAndPush(overrideContact, forcePrompt) {{
+          try {{
+            if (!('Notification' in window)) {{
+              updateNotifStatusUI('⚠️ Shfletuesi nuk mbështet njoftimet', false);
+              return false;
+            }}
+
+            if (Notification.permission === 'granted') {{
+              markDeviceNotifSetupDone();
+              updateNotifStatusUI('🔔 Njoftimet & Zëri Aktive', true);
+              await syncPushSubscriptionOnly(overrideContact);
+              return true;
+            }}
+
+            if (Notification.permission === 'denied') {{
+              updateNotifStatusUI('🚫 Njoftimet e bllokuara në telefon', false);
+              return false;
+            }}
+
+            // Herën e parë në pajisje (ose kur kërkohet explicit), kërko lejen automatikisht
+            const alreadyTriedOnDevice = isDeviceNotifAlreadySetup();
+            if (!alreadyTriedOnDevice || forcePrompt) {{
+              const perm = await Notification.requestPermission().catch(() => Notification.permission);
+              if (perm === 'granted') {{
+                markDeviceNotifSetupDone();
+                updateNotifStatusUI('🔔 Njoftimet & Zëri Aktive', true);
+                await syncPushSubscriptionOnly(overrideContact);
+                return true;
+              }} else if (perm === 'denied') {{
+                updateNotifStatusUI('🚫 Njoftimet e bllokuara në telefon', false);
+                return false;
+              }} else {{
+                updateNotifStatusUI('🔔 Lejo njoftimet (klikoni 🔔)', false);
+                return false;
+              }}
+            }}
+
+            updateNotifStatusUI('🔔 Njoftimet & Zëri Aktive', false);
+            return false;
+          }} catch (e) {{}}
+          return false;
+        }}
+
+        function handleIncomingRealtimePayload(p) {{
+          if (!p) return;
+          const evKey = `${{p.type || 'ev'}}_${{p.appt_id || ''}}_${{p.status || ''}}_${{p.timestamp || ''}}`;
+          if (p.appt_id && SEEN_EVENT_IDS.has(`${{p.type}}_${{p.appt_id}}_${{p.status || ''}}`)) {{
+            return;
+          }}
+          if (p.appt_id) {{
+            SEEN_EVENT_IDS.add(`${{p.type}}_${{p.appt_id}}_${{p.status || ''}}`);
+          }}
+
+          triggerLockScreenAlertFeedback([450, 140, 450, 140, 550]);
+          const isAdm = (CURRENT_ROLE === 'admin');
+          const htmlBody = `<b>${{p.title || 'Njoftim — Grande Studio'}}</b><br>${{p.body || ''}}`;
+          showInAppLockBanner(p.title, htmlBody, p.appt_id || null, isAdm);
+
+          if (document.hidden) {{
+            showSystemBannerFromPage(
+              p.title || 'Grande Studio',
+              p.body || 'Njoftim i ri',
+              p.tag || evKey,
+              p.url || (isAdm ? '/admin' : '/')
+            );
+          }}
+        }}
+
+        function connectRealtimeEventStream() {{
+          if (!('EventSource' in window)) return;
+          if (CURRENT_ROLE !== 'admin' && CURRENT_ROLE !== 'client' && CURRENT_ROLE !== 'client_logged_in') return;
+
+          const contact = (PUSH_CLIENT_CONTACT || localStorage.getItem('gs_client_contact') || '').trim().toLowerCase();
+          const streamUrl = `/api/events/stream?role=${{encodeURIComponent(PUSH_SUB_ROLE)}}&contact=${{encodeURIComponent(contact)}}`;
+
+          try {{
+            if (window.__gsEventSource) {{
+              window.__gsEventSource.close();
+            }}
+            const es = new EventSource(streamUrl);
+            window.__gsEventSource = es;
+            es.onmessage = (event) => {{
+              if (!event.data || event.data === 'ping') return;
+              try {{
+                const payload = JSON.parse(event.data);
+                handleIncomingRealtimePayload(payload);
+              }} catch (e) {{}}
+            }};
+            es.onerror = () => {{
+              es.close();
+              setTimeout(connectRealtimeEventStream, 2500);
+            }};
+          }} catch (e) {{}}
+        }}
+
+        function runFirstOpenDeviceAutoGrant() {{
+          if (!('Notification' in window)) return;
+          if (Notification.permission === 'granted') {{
+            markDeviceNotifSetupDone();
+            updateNotifStatusUI('🔔 Njoftimet & Zëri Aktive', true);
+            syncPushSubscriptionOnly();
+            return;
+          }}
+          if (Notification.permission === 'denied') {{
+            updateNotifStatusUI('🚫 Njoftimet e bllokuara në telefon', false);
+            return;
+          }}
+          // Aktivizim i menjëhershëm automatik sapo hapet programi për herë të parë në pajisje
+          markDeviceNotifSetupDone();
+          updateNotifStatusUI('🔔 Njoftimet & Zëri Aktive', true);
+          autoEnableNotificationsAndPush('', true);
+        }}
+
         if ('serviceWorker' in navigator) {{
           window.addEventListener('load', () => {{
             navigator.serviceWorker.register('/sw.js', {{ scope: '/' }}).then(() => {{
-              autoEnableNotificationsAndPush();
+              runFirstOpenDeviceAutoGrant();
             }}).catch(() => {{}});
           }});
 
           navigator.serviceWorker.addEventListener('message', (event) => {{
             if (event.data && event.data.type === 'GS_PUSH_RECEIVED') {{
-              const p = event.data.payload || {{}};
-              triggerLockScreenAlertFeedback([450, 140, 450, 140, 550]);
-              const isAdm = (CURRENT_ROLE === 'admin');
-              const htmlBody = `<b>${{p.title || 'Njoftim — Grande Studio'}}</b><br>${{p.body || ''}}`;
-              showInAppLockBanner(p.title, htmlBody, p.appt_id || null, isAdm);
+              handleIncomingRealtimePayload(event.data.payload || {{}});
             }}
           }});
 
           document.addEventListener('visibilitychange', () => {{
             if (!document.hidden) {{
               unlockAudioContext();
-              autoEnableNotificationsAndPush();
+              if (Notification.permission === 'granted') {{
+                markDeviceNotifSetupDone();
+                updateNotifStatusUI('🔔 Njoftimet & Zëri Aktive', true);
+                syncPushSubscriptionOnly();
+              }}
+              connectRealtimeEventStream();
             }}
           }});
         }}
 
         window.addEventListener('DOMContentLoaded', () => {{
-          autoEnableNotificationsAndPush();
+          runFirstOpenDeviceAutoGrant();
+          connectRealtimeEventStream();
         }});
 
         function openInstagramProfile(ev) {{
@@ -1628,7 +1886,13 @@ def render_iphone_shell(
 
         document.addEventListener('pointerdown', function() {{
           unlockAudioContext();
-          autoEnableNotificationsAndPush();
+          if (Notification.permission === 'default') {{
+            autoEnableNotificationsAndPush('', true);
+          }} else if (Notification.permission === 'granted') {{
+            markDeviceNotifSetupDone();
+            updateNotifStatusUI('🔔 Njoftimet & Zëri Aktive', true);
+            syncPushSubscriptionOnly();
+          }}
         }}, {{ once: true }});
       </script>
     </body>
@@ -1717,7 +1981,7 @@ def manifest():
 @app.route("/sw.js")
 def service_worker():
     js = """
-    const CACHE_NAME = 'grande-studio-v8';
+    const CACHE_NAME = 'grande-studio-v9';
     const CORE_ASSETS = [
       '/',
       '/manifest.json',
@@ -1739,6 +2003,33 @@ def service_worker():
         )
       );
       self.clients.claim();
+    });
+
+    self.addEventListener('pushsubscriptionchange', event => {
+      event.waitUntil(
+        (async () => {
+          try {
+            const res = await fetch('/api/push/public-key');
+            const info = await res.json();
+            if (!info.publicKey) return;
+            const padding = '='.repeat((4 - info.publicKey.length % 4) % 4);
+            const base64 = (info.publicKey + padding).replace(/-/g, '+').replace(/_/g, '/');
+            const rawData = atob(base64);
+            const keyArr = new Uint8Array(rawData.length);
+            for (let i = 0; i < rawData.length; ++i) keyArr[i] = rawData.charCodeAt(i);
+            const newSub = await self.registration.pushManager.subscribe({
+              userVisibleOnly: true,
+              applicationServerKey: keyArr
+            });
+            const subObj = newSub.toJSON ? newSub.toJSON() : JSON.parse(JSON.stringify(newSub));
+            await fetch('/api/push/subscribe', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(subObj)
+            });
+          } catch (e) {}
+        })()
+      );
     });
 
     self.addEventListener('fetch', event => {
@@ -1865,6 +2156,49 @@ def service_worker():
     return resp
 
 
+@app.route("/api/events/stream")
+def api_events_stream():
+    """Server-Sent Events (SSE) për njoftime të menjëhershme në kohë reale (< 0.2s)."""
+    role = "admin" if (session.get("admin_logged_in") or request.args.get("role") == "admin") else "client"
+    contact = (session.get("client_contact") or request.args.get("contact") or "").strip().lower()
+
+    q: queue.Queue = queue.Queue(maxsize=50)
+    with SSE_LOCK:
+        if role == "admin":
+            ADMIN_SSE_SUBSCRIBERS.append(q)
+        else:
+            CLIENT_SSE_SUBSCRIBERS.setdefault(contact, []).append(q)
+
+    def event_stream():
+        try:
+            yield "data: ping\n\n"
+            while True:
+                try:
+                    data = q.get(timeout=20)
+                    yield f"data: {data}\n\n"
+                except queue.Empty:
+                    yield "data: ping\n\n"
+        except GeneratorExit:
+            pass
+        finally:
+            with SSE_LOCK:
+                if role == "admin":
+                    if q in ADMIN_SSE_SUBSCRIBERS:
+                        ADMIN_SSE_SUBSCRIBERS.remove(q)
+                else:
+                    lst = CLIENT_SSE_SUBSCRIBERS.get(contact, [])
+                    if q in lst:
+                        lst.remove(q)
+
+    headers = {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        "X-Accel-Buffering": "no",
+        "Connection": "keep-alive",
+    }
+    return Response(stream_with_context(event_stream()), headers=headers)
+
+
 @app.route("/api/push/public-key")
 def api_push_public_key():
     keys = get_vapid_keys()
@@ -1896,6 +2230,32 @@ def api_push_subscribe():
     conn.commit()
     conn.close()
     return jsonify({"ok": True, "role": role})
+
+
+@app.route("/api/push/test", methods=["POST"])
+def api_push_test():
+    """Dërgon një njoftim testues të menjëhershëm për të verifikuar bannerin, zërin dhe vibrimin."""
+    data = request.get_json(silent=True) or {}
+    role = "admin" if (session.get("admin_logged_in") or data.get("role") == "admin") else "client"
+    contact = (session.get("client_contact") or data.get("client_contact") or "").strip().lower()
+
+    if role == "admin":
+        send_push_to_admins(
+            title="🔔 Test Njoftimi — Grande Studio Admin",
+            body="Njoftimet me zë, vibrim dhe banner janë aktive dhe punojnë!",
+            url="/admin",
+            appt_id=None,
+        )
+    else:
+        send_push_to_client(
+            contact,
+            title="🔔 Test Njoftimi — Grande Studio",
+            body="Njoftimet për statusin e terminit tuaj janë aktive!",
+            url="/",
+            appt_id=None,
+            status_val="Test",
+        )
+    return jsonify({"ok": True})
 
 
 @app.route("/api/push/action", methods=["POST"])
@@ -1938,6 +2298,8 @@ def api_push_action():
             body=f"Termini juaj për {svc_title} më {appt['appt_date']} në ora {appt['start_time']} u konfirmua!",
             url="/",
             appt_id=int(appt_id),
+            status_val="Konfirmuar",
+            extra_data={"service_name": svc_title, "appt_date": appt["appt_date"], "start_time": appt["start_time"]},
         )
     else:
         send_push_to_client(
@@ -1946,6 +2308,8 @@ def api_push_action():
             body=f"Termini juaj për {svc_title} më {appt['appt_date']} në ora {appt['start_time']} u anulua.",
             url="/",
             appt_id=int(appt_id),
+            status_val="Anuluar",
+            extra_data={"service_name": svc_title, "appt_date": appt["appt_date"], "start_time": appt["start_time"]},
         )
 
     return jsonify({"ok": True, "status": new_status})
@@ -2225,6 +2589,7 @@ def index():
                     )
                     new_appt_id = cur.lastrowid
                     if norm_contact_book:
+                        session.permanent = True
                         session["client_contact"] = norm_contact_book
                     if session.get("client_id"):
                         cur.execute(
@@ -2238,6 +2603,13 @@ def index():
                         body=f"{svc['name']} • Data: {appt_date} në {start_time} • Tel: {client_phone}",
                         url="/admin",
                         appt_id=new_appt_id,
+                        extra_data={
+                            "client_name": display_client_label,
+                            "client_phone": client_phone,
+                            "service_name": svc["name"],
+                            "appt_date": appt_date,
+                            "start_time": start_time,
+                        },
                     )
 
                     msg = f"Kërkesa për termin u dërgua për {display_client_label} më {appt_date} në ora {start_time} ({svc['name']}). Do të njoftoheni sapo admini ta konfirmojë!"
@@ -2426,12 +2798,12 @@ def index():
         {alert_html}
 
         <div class="install-prompt-box" id="pwaInstallBanner" style="display:flex;">
-          <div style="font-size:0.76rem; color:var(--vishnje-dark); line-height:1.3;">
-            <b>📲 Instalo Grande Studio</b><br>
-            Shtoje në ekranin kryesor &amp; aktivizo njoftimet!
+          <div style="font-size:0.75rem; color:var(--vishnje-dark); line-height:1.35;">
+            <b>📲 Grande Studio App</b><br>
+            <span id="notifStatusPill" class="notif-status-pill" style="margin-top:3px;">🔔 Njoftimet &amp; Zëri Aktive</span>
           </div>
-          <div style="display:flex; gap:6px;">
-            <button type="button" onclick="autoEnableNotificationsAndPush(); triggerLockScreenAlertFeedback([250, 90, 250]);" class="btn-3d btn-ghost-3d" style="color:var(--vishnje); border-color:#f43f5e; background:#fff;">🔔</button>
+          <div style="display:flex; gap:5px; align-items:center;">
+            <button type="button" onclick="testNotificationNow()" class="btn-3d btn-ghost-3d" style="color:var(--vishnje); border-color:#f43f5e; background:#fff; padding:7px 9px;" title="Aktivizo dhe testo njoftimin me zë">🔔 Test</button>
             <button type="button" id="pwaInstallBtn" class="btn-3d btn-vishnje-3d" style="padding:7px 11px; font-size:0.75rem; white-space:nowrap;">
               Instalo
             </button>
@@ -2570,21 +2942,17 @@ def index():
         const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
         const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent) && !window.MSStream;
 
-        if (isStandalone && installBanner) {{
-          installBanner.style.display = 'none';
-        }}
-
         window.addEventListener('beforeinstallprompt', (e) => {{
           e.preventDefault();
           deferredPrompt = e;
-          if (!isStandalone && installBanner) {{
-            installBanner.style.display = 'flex';
+          if (!isStandalone && installBtn) {{
+            installBtn.style.display = 'inline-flex';
           }}
         }});
 
         window.addEventListener('appinstalled', () => {{
           deferredPrompt = null;
-          if (installBanner) installBanner.style.display = 'none';
+          if (installBtn) installBtn.style.display = 'none';
           closeInstallModal();
         }});
 
@@ -2592,14 +2960,36 @@ def index():
           if (installModal) installModal.style.display = 'none';
         }}
 
+        async function testNotificationNow() {{
+          unlockAudioContext();
+          const c = (PUSH_CLIENT_CONTACT || localStorage.getItem('gs_client_contact') || '').trim().toLowerCase();
+          await autoEnableNotificationsAndPush(c, true);
+          triggerLockScreenAlertFeedback([350, 120, 350]);
+          showInAppLockBanner(
+            '🔔 Test Njoftimi — Grande Studio',
+            '<b>Njoftimet & Zëri punojnë!</b><br>Do të njoftoheni menjëherë sapo admini të konfirmojë terminin.',
+            null,
+            false
+          );
+          showSystemBannerFromPage(
+            '🔔 Test Njoftimi — Grande Studio',
+            'Njoftimet me banner, zë dhe vibrim janë aktive!',
+            'gs-test-client',
+            '/'
+          );
+        }}
+
         if (installBtn) {{
+          if (isStandalone) {{
+            installBtn.style.display = 'none';
+          }}
           installBtn.addEventListener('click', async () => {{
             if (deferredPrompt) {{
               deferredPrompt.prompt();
               const choice = await deferredPrompt.userChoice;
               deferredPrompt = null;
-              if (choice && choice.outcome === 'accepted' && installBanner) {{
-                installBanner.style.display = 'none';
+              if (choice && choice.outcome === 'accepted') {{
+                installBtn.style.display = 'none';
               }}
               return;
             }}
@@ -2651,12 +3041,18 @@ def index():
         if (clientContactInput) {{
           if (clientContactInput.value) {{
             try {{ localStorage.setItem('gs_client_contact', clientContactInput.value.trim().toLowerCase()); }} catch (e) {{}}
+          }} else {{
+            try {{
+              const storedC = localStorage.getItem('gs_client_contact');
+              if (storedC) clientContactInput.value = storedC;
+            }} catch (e) {{}}
           }}
           clientContactInput.addEventListener('blur', () => {{
             const val = clientContactInput.value.trim().toLowerCase();
             if (val) {{
               try {{ localStorage.setItem('gs_client_contact', val); }} catch (e) {{}}
               autoEnableNotificationsAndPush(val);
+              connectRealtimeEventStream();
             }}
           }});
         }}
@@ -2722,10 +3118,12 @@ def index():
             return;
           }}
           if (clientContactInput && clientContactInput.value) {{
-            try {{ localStorage.setItem('gs_client_contact', clientContactInput.value.trim().toLowerCase()); }} catch (err) {{}}
+            const v = clientContactInput.value.trim().toLowerCase();
+            try {{ localStorage.setItem('gs_client_contact', v); }} catch (err) {{}}
           }}
         }});
 
+        // Backup polling çdo 3 sekonda nëse SSE ndërpritet nga rrjeti
         setInterval(async () => {{
           try {{
             const c = (PUSH_CLIENT_CONTACT || localStorage.getItem('gs_client_contact') || '').trim();
@@ -2735,22 +3133,17 @@ def index():
             const data = await res.json();
             if (data.updates && data.updates.length > 0) {{
               const u = data.updates[0];
-              triggerLockScreenAlertFeedback([400, 140, 400, 140, 500]);
-
-              const banner = document.getElementById('clientLiveToastBanner');
-              const titleEl = document.getElementById('clientLiveToastTitle');
-              const bodyEl = document.getElementById('clientLiveToastBody');
-              if (u.status === 'Konfirmuar') {{
-                titleEl.textContent = '✅ TERMINI U KONFIRMUA!';
-                bodyEl.innerHTML = `Trajtimi: <b>${{u.service_name || 'Trajtim'}}</b><br>📅 Data: <b>${{u.appt_date}}</b> në ora <b>${{u.start_time}}</b>`;
-              }} else {{
-                titleEl.textContent = '❌ TERMINI U ANULUA';
-                bodyEl.innerHTML = `Trajtimi: <b>${{u.service_name || 'Trajtim'}}</b><br>📅 Data: <b>${{u.appt_date}}</b> në ora <b>${{u.start_time}}</b>`;
-              }}
-              banner.style.display = 'block';
+              handleIncomingRealtimePayload({{
+                type: 'status_update',
+                appt_id: u.id,
+                status: u.status,
+                title: u.status === 'Konfirmuar' ? '✅ TERMINI U KONFIRMUA!' : '❌ TERMINI U ANULUA',
+                body: `Trajtimi: ${{u.service_name || 'Trajtim'}} • Data: ${{u.appt_date}} në ora ${{u.start_time}}`,
+                url: '/'
+              }});
             }}
           }} catch (e) {{}}
-        }}, 8000);
+        }}, 3000);
 
         loadSlots();
       </script>
@@ -3126,6 +3519,8 @@ def admin_panel():
                             body=f"Termini juaj për {svc_title} më {appt_row['appt_date']} në ora {appt_row['start_time']} u konfirmua!",
                             url="/",
                             appt_id=appt_id,
+                            status_val="Konfirmuar",
+                            extra_data={"service_name": svc_title, "appt_date": appt_row["appt_date"], "start_time": appt_row["start_time"]},
                         )
                     else:
                         send_push_to_client(
@@ -3134,6 +3529,8 @@ def admin_panel():
                             body=f"Termini juaj për {svc_title} më {appt_row['appt_date']} në ora {appt_row['start_time']} u anulua.",
                             url="/",
                             appt_id=appt_id,
+                            status_val="Anuluar",
+                            extra_data={"service_name": svc_title, "appt_date": appt_row["appt_date"], "start_time": appt_row["start_time"]},
                         )
 
                 feedback_msg = f"Termini u {new_status.lower()} dhe klienti u njoftua!"
@@ -3403,12 +3800,18 @@ def admin_panel():
 
         <div class="card-3d" style="padding:11px 12px; background:#fff9fb;">
           <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
-            <div style="font-size:0.76rem; font-weight:700; color:var(--vishnje);">
-              🔔 Njoftimet &amp; zëri aktivë • <span id="autoSaveIndicator">Ruajtje automatike</span>
+            <div style="font-size:0.74rem; font-weight:700; color:var(--vishnje);">
+              <span id="notifStatusPill" class="notif-status-pill">🔔 Njoftimet &amp; Zëri Aktive</span>
+              <span id="autoSaveIndicator" style="display:block; margin-top:4px; color:var(--muted);">Ruajtje automatike</span>
             </div>
-            <button type="button" onclick="openRegisteredClientsModal()" class="btn-3d btn-vishnje-3d" style="padding:7px 11px; font-size:0.76rem;">
-              👥 Klientët e Regjistruar ({len(registered_clients)})
-            </button>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" onclick="testAdminNotificationNow()" class="btn-3d btn-ghost-3d" style="color:var(--vishnje); border-color:#f43f5e; background:#fff; padding:7px 9px;">
+                🔔 Test Njoftimin
+              </button>
+              <button type="button" onclick="openRegisteredClientsModal()" class="btn-3d btn-vishnje-3d" style="padding:7px 11px; font-size:0.76rem;">
+                👥 Klientët ({len(registered_clients)})
+              </button>
+            </div>
           </div>
         </div>
 
@@ -3521,6 +3924,24 @@ def admin_panel():
         let lastKnownMaxId = {max_existing_id};
         const saveIndicator = document.getElementById('autoSaveIndicator');
 
+        async function testAdminNotificationNow() {{
+          unlockAudioContext();
+          await autoEnableNotificationsAndPush('', true);
+          triggerLockScreenAlertFeedback([450, 140, 450, 140, 550]);
+          showInAppLockBanner(
+            '🔔 Test Njoftimi — Admin',
+            '<b>Njoftimet & Zëri punojnë!</b><br>Do të njoftoheni në sekondë sapo një klient bën rezervim.',
+            null,
+            true
+          );
+          showSystemBannerFromPage(
+            '🔔 Test Njoftimi — Grande Studio Admin',
+            'Njoftimet me banner, zë dhe vibrim janë aktive!',
+            'gs-test-admin',
+            '/admin'
+          );
+        }}
+
         function openRegisteredClientsModal() {{
           const m = document.getElementById('registeredClientsModal');
           if (m) m.style.display = 'flex';
@@ -3617,6 +4038,7 @@ def admin_panel():
           }});
         }});
 
+        // Backup polling çdo 3 sekonda nëse SSE ndërpritet nga rrjeti
         setInterval(async () => {{
           try {{
             const res = await fetch('/api/admin/new-bookings');
@@ -3626,21 +4048,18 @@ def admin_panel():
               const newest = data.bookings[0];
               if (newest.id > lastKnownMaxId) {{
                 lastKnownMaxId = newest.id;
-                triggerLockScreenAlertFeedback([450, 140, 450, 140, 550, 140, 450]);
-
-                const toast = document.getElementById('liveToastBanner');
-                const toastBody = document.getElementById('liveToastBody');
-                const toastActions = document.getElementById('liveToastActions');
-                toastBody.innerHTML = `<b>${{newest.client_name}}</b> (${{newest.client_phone}})<br>💅 ${{newest.service_name}} — 📅 ${{newest.appt_date}} në <b>${{newest.start_time}}</b>`;
-                toastActions.innerHTML = `
-                  <button type="button" onclick="handleQuickApptAction(${{newest.id}}, 'Konfirmuar')" class="btn-3d btn-confirm-3d" style="width:100%;">✅ Konfirmo</button>
-                  <button type="button" onclick="handleQuickApptAction(${{newest.id}}, 'Anuluar')" class="btn-3d btn-cancel-3d" style="width:100%;">❌ Anulo</button>
-                `;
-                toast.style.display = 'block';
+                handleIncomingRealtimePayload({{
+                  type: 'new_booking',
+                  appt_id: newest.id,
+                  status: newest.status,
+                  title: `🔔 Kërkesë për Termin: ${{newest.client_name}}`,
+                  body: `${{newest.client_name}} (${{newest.client_phone}}) • ${{newest.service_name}} — ${{newest.appt_date}} në ${{newest.start_time}}`,
+                  url: '/admin'
+                }});
               }}
             }}
           }} catch (e) {{}}
-        }}, 8000);
+        }}, 3000);
       </script>
     """
     return render_iphone_shell("Paneli i Adminit — Grande Studio", inner, role_tag="admin")
