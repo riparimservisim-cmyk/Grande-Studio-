@@ -1,4 +1,4 @@
-import html
+import base64
 import json
 import os
 import random
@@ -6,7 +6,9 @@ import secrets
 import smtplib
 import sqlite3
 import string
+import struct
 import time
+import zlib
 from datetime import datetime, timedelta
 from email.message import EmailMessage
 from functools import wraps
@@ -22,12 +24,15 @@ except ImportError:
 try:
     from pywebpush import webpush, WebPushException
     from py_vapid import Vapid
+    from cryptography.hazmat.primitives import serialization
     HAS_WEBPUSH = True
 except ImportError:
     HAS_WEBPUSH = False
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.environ.get("DATA_DIR", BASE_DIR)
 STATIC_DIR = os.path.join(BASE_DIR, "static")
+os.makedirs(DATA_DIR, exist_ok=True)
 os.makedirs(STATIC_DIR, exist_ok=True)
 
 SCRIPT_MTIME = os.path.getmtime(__file__) if os.path.exists(__file__) else 0
@@ -36,34 +41,31 @@ IG_WEB_URL = f"https://www.instagram.com/{IG_USERNAME}/"
 IG_APP_URL = f"instagram://user?username={IG_USERNAME}"
 
 app = Flask(__name__, static_folder=STATIC_DIR)
-app.secret_key = os.environ.get("SECRET_KEY") or "grande_studio_persistent_secret_key_2026"
+app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 app.permanent_session_lifetime = timedelta(days=3650)
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
-DB_PATH = os.path.join(BASE_DIR, "grande_studio.db")
-VAPID_KEYS_PATH = os.path.join(BASE_DIR, "vapid_keys.json")
+DB_PATH = os.path.join(DATA_DIR, "grande_studio.db")
+VAPID_KEYS_PATH = os.path.join(DATA_DIR, "vapid_keys.json")
 
-# Orari i punës së sallonit (09:00 - 18:30, hap çdo 30 minuta)
 WORK_START = "09:00"
 WORK_END = "18:30"
 SLOT_STEP_MIN = 30
 
-# Konfigurimi opsional SMTP për dërgim real emaili
 SMTP_HOST = os.environ.get("SMTP_HOST", "")
 SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
 SMTP_USER = os.environ.get("SMTP_USER", "")
 SMTP_PASS = os.environ.get("SMTP_PASS", "")
 SMTP_FROM = os.environ.get("SMTP_FROM", SMTP_USER or "noreply@grandestudio.local")
 
-# Mbrojtje kundër tentativave të shpejta të gabuara të kyçjes (brute-force)
 FAILED_LOGIN_TRACKER: dict[str, list[float]] = {}
 MAX_FAILED_ATTEMPTS = 5
 LOCK_WINDOW_SECONDS = 300
 
 
 def get_vapid_keys() -> dict:
-    """Gjeneron ose ngarkon çelësat VAPID për Web Push Notifications në iPhone & Android."""
+    """Gjeneron ose ngarkon çelësat VAPID për Web Push Notifications."""
     if os.path.exists(VAPID_KEYS_PATH):
         try:
             with open(VAPID_KEYS_PATH, "r", encoding="utf-8") as f:
@@ -75,14 +77,12 @@ def get_vapid_keys() -> dict:
 
     if HAS_WEBPUSH:
         try:
-            import base64
-            from cryptography.hazmat.primitives import serialization
             vapid = Vapid()
             vapid.generate_keys()
             priv_pem = vapid.private_pem().decode("utf-8")
             pub_raw = vapid.public_key.public_bytes(
                 serialization.Encoding.X962,
-                serialization.PublicFormat.UncompressedPoint
+                serialization.PublicFormat.UncompressedPoint,
             )
             pub_b64 = base64.urlsafe_b64encode(pub_raw).rstrip(b"=").decode("utf-8")
             keys = {"private_key": priv_pem, "public_key": pub_b64}
@@ -132,9 +132,7 @@ def prepare_clean_nails_asset() -> str | None:
 
     src_file = next((p for p in candidates if os.path.exists(p)), None)
     if not src_file:
-        if os.path.exists(clean_path):
-            return "/static/thonjet_clean.png"
-        return None
+        return "/static/thonjet_clean.png" if os.path.exists(clean_path) else None
 
     latest_m = max(os.path.getmtime(src_file), SCRIPT_MTIME)
     if os.path.exists(clean_path) and os.path.getmtime(clean_path) >= latest_m:
@@ -143,17 +141,16 @@ def prepare_clean_nails_asset() -> str | None:
     if HAS_PIL:
         try:
             img = Image.open(src_file).convert("RGBA")
-            w, h = img.size
+            w, _ = img.size
             pixels = list(img.getdata())
 
             grande_pink = (242, 118, 224)
             pure_white = (255, 255, 255)
-            subtext_y_start = int(h * 0.72)
+            subtext_y_start = int(img.size[1] * 0.72)
 
             new_pixels = []
-            for idx, (r, g, b, a) in enumerate(pixels):
+            for idx, (r, g, b, _) in enumerate(pixels):
                 y = idx // w
-
                 if r >= 238 and g >= 238 and b >= 238:
                     new_pixels.append((255, 255, 255, 0))
                     continue
@@ -212,9 +209,7 @@ def prepare_ig_avatar_asset() -> str | None:
 
     src_file = next((p for p in candidates if os.path.exists(p)), None)
     if not src_file:
-        if os.path.exists(clean_path):
-            return "/static/ig_avatar_clean.png"
-        return None
+        return "/static/ig_avatar_clean.png" if os.path.exists(clean_path) else None
 
     latest_m = max(os.path.getmtime(src_file), SCRIPT_MTIME)
     if os.path.exists(clean_path) and os.path.getmtime(clean_path) >= latest_m:
@@ -248,7 +243,6 @@ def prepare_ig_avatar_asset() -> str | None:
 
 
 def prepare_app_icons() -> None:
-    """Gjeneron ikonat 192x192 dhe 512x512 për instalimin PWA në iPhone dhe Android."""
     icon_192 = os.path.join(STATIC_DIR, "icon-192.png")
     icon_512 = os.path.join(STATIC_DIR, "icon-512.png")
     if os.path.exists(icon_192) and os.path.exists(icon_512):
@@ -291,14 +285,13 @@ def prepare_app_icons() -> None:
         except Exception:
             pass
 
-    import zlib
-    import struct
-
     def make_solid_png(w: int, h: int, rgba: tuple[int, int, int, int]) -> bytes:
         raw_row = b"\x00" + bytes(rgba) * w
         raw_data = raw_row * h
+
         def chunk(tag: bytes, data: bytes) -> bytes:
             return struct.pack("!I", len(data)) + tag + data + struct.pack("!I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
         ihdr = struct.pack("!IIBBBBB", w, h, 8, 6, 0, 0, 0)
         return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw_data)) + chunk(b"IEND", b"")
 
@@ -309,10 +302,9 @@ def prepare_app_icons() -> None:
 
 
 def get_db():
-    conn = sqlite3.connect(DB_PATH, timeout=15)
+    conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.execute("PRAGMA journal_mode = WAL")
     return conn
 
 
@@ -453,7 +445,6 @@ def init_db():
 
 
 def normalize_contact_identifier(raw_val: str) -> tuple[str, str]:
-    """Kthen (contact_type, normalized_value) ku contact_type është 'email' ose 'instagram'."""
     val = (raw_val or "").strip()
     if "@" in val and "." in val.split("@")[-1]:
         return "email", val.lower()
@@ -511,7 +502,6 @@ def get_salon_settings() -> dict:
 
 
 def dispatch_web_push(subs: list[sqlite3.Row], payload_dict: dict) -> None:
-    """Dërgon Web Push Notifications me prioritet të lartë (urgency: high) për zë, vibrim dhe banner në Lock Screen."""
     if not HAS_WEBPUSH or not subs:
         return
     vapid = get_vapid_keys()
@@ -528,9 +518,12 @@ def dispatch_web_push(subs: list[sqlite3.Row], payload_dict: dict) -> None:
                 subscription_info=sub_info,
                 data=payload,
                 vapid_private_key=vapid["private_key"],
-                vapid_claims={"sub": "mailto:noreply@grandestudio.local"},
+                vapid_claims={"sub": "mailto:admin@grandestudio.local"},
                 ttl=86400,
-                headers={"Urgency": "high", "Topic": payload_dict.get("tag", "grande-studio")}
+                headers={
+                    "Urgency": "high",
+                    "Topic": str(payload_dict.get("tag", "grande-studio"))[:32],
+                },
             )
         except WebPushException as ex:
             if ex.response and ex.response.status_code in (404, 410):
@@ -567,18 +560,17 @@ def send_push_to_admins(title: str, body: str, url: str = "/admin", appt_id: int
         "appt_id": appt_id,
         "tag": f"grande-studio-admin-{appt_id or 'alert'}",
         "actions": actions,
-        "timestamp": datetime.now().isoformat()
+        "timestamp": datetime.now().isoformat(),
     })
 
 
 def send_push_to_client(client_contact: str, title: str, body: str, url: str = "/", appt_id: int | None = None) -> None:
     conn = get_db()
     cur = conn.cursor()
-    clean_contact = (client_contact or "").strip().lower()
-    if clean_contact:
+    if client_contact:
         cur.execute(
-            "SELECT id, subscription_json FROM push_subscriptions WHERE role = 'client' AND (LOWER(client_contact) = ? OR client_contact = '')",
-            (clean_contact,),
+            "SELECT id, subscription_json FROM push_subscriptions WHERE role = 'client' AND (client_contact = ? OR client_contact = '')",
+            (client_contact.strip().lower(),),
         )
     else:
         cur.execute("SELECT id, subscription_json FROM push_subscriptions WHERE role = 'client'")
@@ -592,7 +584,7 @@ def send_push_to_client(client_contact: str, title: str, body: str, url: str = "
         "appt_id": appt_id,
         "tag": f"grande-studio-client-{appt_id or 'alert'}",
         "actions": [],
-        "timestamp": datetime.now().isoformat()
+        "timestamp": datetime.now().isoformat(),
     })
 
 
@@ -696,9 +688,7 @@ def get_banner_artwork_html() -> str:
     if ig_avatar_url:
         ig_top_html = f'<img src="{ig_avatar_url}" alt="Instagram Grande Studio" class="ig-banner-avatar">'
     else:
-        ig_top_html = """
-        <div class="ig-banner-avatar ig-fallback-badge" aria-hidden="true">IG</div>
-        """
+        ig_top_html = '<div class="ig-banner-avatar ig-fallback-badge" aria-hidden="true">IG</div>'
 
     if nails_url:
         nails_bottom_html = f'<img src="{nails_url}" alt="Grande Studio Nails" class="nails-banner-bottom">'
@@ -971,9 +961,7 @@ BASE_STYLE = """
     box-shadow: 0 4px 0 var(--vishnje-dark), 0 7px 14px rgba(114, 9, 29, 0.26);
   }
 
-  .btn-vishnje-3d:active {
-    box-shadow: 0 2px 0 var(--vishnje-dark);
-  }
+  .btn-vishnje-3d:active { box-shadow: 0 2px 0 var(--vishnje-dark); }
 
   .btn-confirm-3d {
     background: linear-gradient(180deg, #16a34a, #15803d);
@@ -983,20 +971,12 @@ BASE_STYLE = """
     box-shadow: 0 3px 0 #14532d, 0 5px 10px rgba(21, 128, 61, 0.25);
   }
 
-  .btn-confirm-3d:active {
-    box-shadow: 0 1px 0 #14532d;
-  }
-
   .btn-cancel-3d {
     background: linear-gradient(180deg, #e11d48, #be123c);
     color: #fff;
     padding: 8px 10px;
     font-size: 0.76rem;
     box-shadow: 0 3px 0 #881337, 0 5px 10px rgba(190, 18, 60, 0.25);
-  }
-
-  .btn-cancel-3d:active {
-    box-shadow: 0 1px 0 #881337;
   }
 
   .btn-ghost-3d {
@@ -1009,10 +989,6 @@ BASE_STYLE = """
     white-space: nowrap;
   }
 
-  .btn-ghost-3d:active {
-    box-shadow: 0 1px 0 rgba(45, 2, 10, 0.65);
-  }
-
   .btn-ig-3d {
     background: linear-gradient(135deg, #f58529, #dd2a7b 55%, #8134af);
     color: #fff;
@@ -1023,13 +999,7 @@ BASE_STYLE = """
     white-space: nowrap;
   }
 
-  .btn-ig-3d:active {
-    box-shadow: 0 1px 0 rgba(45, 2, 10, 0.7);
-  }
-
-  .container {
-    padding: 13px 12px 28px;
-  }
+  .container { padding: 13px 12px 28px; }
 
   .combo-banner {
     background: linear-gradient(135deg, #47020e 0%, #7a0a1f 55%, #a81632 100%);
@@ -1080,11 +1050,7 @@ BASE_STYLE = """
     z-index: 1;
   }
 
-  .combo-banner-content {
-    position: relative;
-    z-index: 3;
-    max-width: 100%;
-  }
+  .combo-banner-content { position: relative; z-index: 3; max-width: 100%; }
 
   .combo-banner h3 {
     margin: 0 0 4px;
@@ -1147,7 +1113,6 @@ BASE_STYLE = """
     text-align: center;
   }
 
-  .tab-btn:active { transform: translateY(3px); box-shadow: 0 1px 0 #dec0c8; }
   .tab-btn.active {
     background: linear-gradient(180deg, var(--vishnje-bright), var(--vishnje));
     color: #fff;
@@ -1172,11 +1137,7 @@ BASE_STYLE = """
     box-shadow: 0 5px 0 #e6cbd2, 0 10px 20px rgba(74, 4, 17, 0.07);
   }
 
-  h2 {
-    margin: 0 0 9px;
-    font-size: 0.98rem;
-    color: var(--vishnje);
-  }
+  h2 { margin: 0 0 9px; font-size: 0.98rem; color: var(--vishnje); }
 
   .cat-filter-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
   .cat-chip-3d {
@@ -1191,7 +1152,6 @@ BASE_STYLE = """
     box-shadow: 0 3px 0 #dfc2ca;
   }
 
-  .cat-chip-3d:active { transform: translateY(2px); box-shadow: 0 1px 0 #dfc2ca; }
   .cat-chip-3d.active {
     background: linear-gradient(180deg, var(--vishnje-bright), var(--vishnje));
     color: #fff;
@@ -1217,12 +1177,6 @@ BASE_STYLE = """
     color: var(--text);
   }
 
-  input:focus, select:focus, textarea:focus {
-    outline: none;
-    border-color: var(--vishnje-bright);
-    box-shadow: 0 0 0 3px rgba(184, 29, 61, 0.14);
-  }
-
   .slots { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
   .slot-3d {
     padding: 7px 10px;
@@ -1236,7 +1190,6 @@ BASE_STYLE = """
     box-shadow: 0 3px 0 #d6aeb8;
   }
 
-  .slot-3d:active { transform: translateY(2px); box-shadow: 0 1px 0 #d6aeb8; }
   .slot-3d.active {
     background: linear-gradient(180deg, var(--vishnje-bright), var(--vishnje));
     color: #fff;
@@ -1378,7 +1331,6 @@ BASE_STYLE = """
     margin-bottom: 3px;
   }
 
-  .btn-sm-3d:active { transform: translateY(2px); box-shadow: none; }
   .btn-del { background: #ffe3e3; color: #b41e2d; }
   .btn-seen { background: #dcfce7; color: #166534; }
 
@@ -1398,7 +1350,6 @@ BASE_STYLE = """
     padding: 10px 12px;
     margin-bottom: 8px;
     cursor: pointer;
-    transition: border-color 0.15s ease, background 0.15s ease;
   }
 
   .client-list-item.selected {
@@ -1475,7 +1426,6 @@ def render_iphone_shell(
       <meta name="robots" content="index, follow, max-image-preview:large">
       <link rel="canonical" href="{canonical_url}">
 
-      <!-- Open Graph / Social & Google Preview -->
       <meta property="og:type" content="website">
       <meta property="og:site_name" content="Grande Studio">
       <meta property="og:title" content="{title}">
@@ -1483,7 +1433,6 @@ def render_iphone_shell(
       <meta property="og:url" content="{canonical_url}">
       <meta property="og:image" content="{icon_url}">
 
-      <!-- PWA & Mobile App Support (iPhone & Samsung) -->
       <meta name="theme-color" content="#72091d">
       <meta name="mobile-web-app-capable" content="yes">
       <meta name="apple-mobile-web-app-capable" content="yes">
@@ -1493,7 +1442,6 @@ def render_iphone_shell(
       <link rel="icon" type="image/png" href="/static/icon-192.png">
       <link rel="manifest" href="/manifest.json">
 
-      <!-- Structured Data për Google Search -->
       <script type="application/ld+json">{schema_json}</script>
       {BASE_STYLE}
     </head>
@@ -1517,17 +1465,6 @@ def render_iphone_shell(
         const PUSH_SUB_ROLE = '{push_role}';
         const PUSH_CLIENT_CONTACT = '{safe_client_contact}';
 
-        try {{
-          if (CURRENT_ROLE === 'admin') {{
-            localStorage.setItem('grande_studio_last_role', 'admin');
-          }} else if (CURRENT_ROLE === 'client_logged_in') {{
-            localStorage.setItem('grande_studio_last_role', 'client');
-          }}
-          if (PUSH_CLIENT_CONTACT) {{
-            localStorage.setItem('gs_client_contact', PUSH_CLIENT_CONTACT);
-          }}
-        }} catch (e) {{}}
-
         function unlockAudioContext() {{
           try {{
             const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -1544,20 +1481,66 @@ def render_iphone_shell(
           try {{
             unlockAudioContext();
             const ctx = window.__gsAudioCtx || new (window.AudioContext || window.webkitAudioContext)();
-            const notes = [587.33, 880.00, 1174.66];
-            notes.forEach((freq, idx) => {{
+            const chimeSeq = [
+              {{ freq: 659.25, start: 0.00, dur: 0.18 }},
+              {{ freq: 880.00, start: 0.16, dur: 0.20 }},
+              {{ freq: 1174.66, start: 0.34, dur: 0.34 }},
+              {{ freq: 880.00, start: 0.64, dur: 0.18 }},
+              {{ freq: 1174.66, start: 0.80, dur: 0.42 }}
+            ];
+            chimeSeq.forEach((n) => {{
               const osc = ctx.createOscillator();
               const gain = ctx.createGain();
-              osc.type = 'sine';
-              osc.frequency.setValueAtTime(freq, ctx.currentTime + idx * 0.14);
-              gain.gain.setValueAtTime(0.001, ctx.currentTime + idx * 0.14);
-              gain.gain.exponentialRampToValueAtTime(0.45, ctx.currentTime + idx * 0.14 + 0.03);
-              gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + idx * 0.14 + 0.45);
+              osc.type = 'triangle';
+              const t0 = ctx.currentTime + n.start;
+              osc.frequency.setValueAtTime(n.freq, t0);
+              gain.gain.setValueAtTime(0.001, t0);
+              gain.gain.exponentialRampToValueAtTime(0.65, t0 + 0.025);
+              gain.gain.exponentialRampToValueAtTime(0.001, t0 + n.dur);
               osc.connect(gain);
               gain.connect(ctx.destination);
-              osc.start(ctx.currentTime + idx * 0.14);
-              osc.stop(ctx.currentTime + idx * 0.14 + 0.46);
+              osc.start(t0);
+              osc.stop(t0 + n.dur + 0.03);
             }});
+          }} catch (e) {{}}
+        }}
+
+        function triggerLockScreenAlertFeedback(pattern) {{
+          const vibPattern = Array.isArray(pattern) && pattern.length ? pattern : [450, 140, 450, 140, 550];
+          try {{
+            if (navigator.vibrate) {{
+              navigator.vibrate(vibPattern);
+            }}
+          }} catch (e) {{}}
+          playAutoAlertSound();
+        }}
+
+        function showInAppLockBanner(titleText, bodyText, apptId, isAdminToast) {{
+          try {{
+            if (isAdminToast) {{
+              const toast = document.getElementById('liveToastBanner');
+              const toastBody = document.getElementById('liveToastBody');
+              const toastActions = document.getElementById('liveToastActions');
+              if (toast && toastBody) {{
+                toastBody.innerHTML = bodyText;
+                if (toastActions && apptId) {{
+                  toastActions.innerHTML = `
+                    <button type="button" onclick="handleQuickApptAction(${{apptId}}, 'Konfirmuar')" class="btn-3d btn-confirm-3d" style="width:100%;">✅ Konfirmo</button>
+                    <button type="button" onclick="handleQuickApptAction(${{apptId}}, 'Anuluar')" class="btn-3d btn-cancel-3d" style="width:100%;">❌ Anulo</button>
+                  `;
+                }}
+                toast.style.display = 'block';
+              }}
+            }} else {{
+              const banner = document.getElementById('clientLiveToastBanner');
+              const titleEl = document.getElementById('clientLiveToastTitle');
+              const bodyEl = document.getElementById('clientLiveToastBody');
+              if (banner && titleEl && bodyEl) {{
+                if (titleText) titleEl.textContent = titleText;
+                bodyEl.innerHTML = bodyText;
+                banner.style.display = 'block';
+              }}
+            }}
           }} catch (e) {{}}
         }}
 
@@ -1574,11 +1557,10 @@ def render_iphone_shell(
 
         async function autoEnableNotificationsAndPush(overrideContact) {{
           try {{
-            if (!('Notification' in window)) return;
-            if (Notification.permission === 'default') {{
+            if ('Notification' in window && Notification.permission === 'default') {{
               await Notification.requestPermission().catch(() => {{}});
             }}
-            if (Notification.permission === 'granted' && 'serviceWorker' in navigator && 'PushManager' in window) {{
+            if ('Notification' in window && Notification.permission === 'granted' && 'serviceWorker' in navigator && 'PushManager' in window) {{
               const reg = await navigator.serviceWorker.ready;
               const keyRes = await fetch('/api/push/public-key');
               const keyData = await keyRes.json();
@@ -1589,12 +1571,8 @@ def render_iphone_shell(
                   applicationServerKey: urlBase64ToUint8Array(keyData.publicKey)
                 }});
                 const subJson = sub.toJSON ? sub.toJSON() : JSON.parse(JSON.stringify(sub));
-                const activeContact = (overrideContact || PUSH_CLIENT_CONTACT || localStorage.getItem('gs_client_contact') || '').toLowerCase();
-                if (activeContact) {{
-                  try {{ localStorage.setItem('gs_client_contact', activeContact); }} catch (e) {{}}
-                }}
                 subJson.role = PUSH_SUB_ROLE;
-                subJson.client_contact = activeContact;
+                subJson.client_contact = (overrideContact || PUSH_CLIENT_CONTACT || localStorage.getItem('gs_client_contact') || '').toLowerCase();
                 await fetch('/api/push/subscribe', {{
                   method: 'POST',
                   headers: {{ 'Content-Type': 'application/json' }},
@@ -1614,8 +1592,18 @@ def render_iphone_shell(
 
           navigator.serviceWorker.addEventListener('message', (event) => {{
             if (event.data && event.data.type === 'GS_PUSH_RECEIVED') {{
-              playAutoAlertSound();
-              if (navigator.vibrate) navigator.vibrate([300, 150, 300, 150, 400]);
+              const p = event.data.payload || {{}};
+              triggerLockScreenAlertFeedback([450, 140, 450, 140, 550]);
+              const isAdm = (CURRENT_ROLE === 'admin');
+              const htmlBody = `<b>${{p.title || 'Njoftim — Grande Studio'}}</b><br>${{p.body || ''}}`;
+              showInAppLockBanner(p.title, htmlBody, p.appt_id || null, isAdm);
+            }}
+          }});
+
+          document.addEventListener('visibilitychange', () => {{
+            if (!document.hidden) {{
+              unlockAudioContext();
+              autoEnableNotificationsAndPush();
             }}
           }});
         }}
@@ -1638,7 +1626,6 @@ def render_iphone_shell(
           }}, 650);
         }}
 
-        // Aktivizon audion dhe lejen e njoftimeve në prekjen e parë pa rifreskuar faqen
         document.addEventListener('pointerdown', function() {{
           unlockAudioContext();
           autoEnableNotificationsAndPush();
@@ -1730,7 +1717,7 @@ def manifest():
 @app.route("/sw.js")
 def service_worker():
     js = """
-    const CACHE_NAME = 'grande-studio-v7';
+    const CACHE_NAME = 'grande-studio-v8';
     const CORE_ASSETS = [
       '/',
       '/manifest.json',
@@ -1752,34 +1739,6 @@ def service_worker():
         )
       );
       self.clients.claim();
-    });
-
-    self.addEventListener('pushsubscriptionchange', event => {
-      event.waitUntil(
-        fetch('/api/push/public-key')
-          .then(r => r.json())
-          .then(keyData => {
-            if (!keyData.publicKey) return null;
-            const padding = '='.repeat((4 - keyData.publicKey.length % 4) % 4);
-            const b64 = (keyData.publicKey + padding).replace(/-/g, '+').replace(/_/g, '/');
-            const raw = atob(b64);
-            const arr = new Uint8Array(raw.length);
-            for (let i = 0; i < raw.length; i++) arr[i] = raw.charCodeAt(i);
-            return self.registration.pushManager.subscribe({
-              userVisibleOnly: true,
-              applicationServerKey: arr
-            });
-          })
-          .then(newSub => {
-            if (!newSub) return null;
-            return fetch('/api/push/subscribe', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify(newSub.toJSON ? newSub.toJSON() : newSub)
-            });
-          })
-          .catch(() => {})
-      );
     });
 
     self.addEventListener('fetch', event => {
@@ -1826,15 +1785,18 @@ def service_worker():
         body: data.body,
         icon: '/static/icon-192.png',
         badge: '/static/icon-192.png',
-        vibrate: [400, 150, 400, 150, 500],
+        vibrate: [450, 140, 450, 140, 550, 140, 450],
         silent: false,
         tag: data.tag || 'grande-studio-booking',
         renotify: true,
         requireInteraction: true,
+        timestamp: Date.now(),
         actions: Array.isArray(data.actions) ? data.actions : [],
         data: {
           url: data.url || '/admin',
-          appt_id: data.appt_id || null
+          appt_id: data.appt_id || null,
+          title: data.title || 'Grande Studio',
+          body: data.body || ''
         }
       };
 
@@ -1871,7 +1833,8 @@ def service_worker():
                 body: `Statusi i terminit #${apptId} u përditësua në: ${newStatus}.`,
                 icon: '/static/icon-192.png',
                 badge: '/static/icon-192.png',
-                vibrate: [200, 100, 200],
+                vibrate: [300, 120, 300],
+                silent: false,
                 tag: 'grande-studio-action-feedback'
               }
             );
@@ -1937,7 +1900,6 @@ def api_push_subscribe():
 
 @app.route("/api/push/action", methods=["POST"])
 def api_push_action():
-    """Ekzekuton konfirmimin ose anulimin direkt nga butonat e njoftimit në Lock Screen ose nga paneli."""
     data = request.get_json(silent=True) or {}
     appt_id = data.get("appt_id")
     new_status = data.get("status")
@@ -1991,7 +1953,6 @@ def api_push_action():
 
 @app.route("/api/client/status-updates")
 def api_client_status_updates():
-    """Kontrollon nëse ka përditësim statusi për klientin (Konfirmuar / Anuluar) për zë, vibrim dhe banner."""
     contact = (session.get("client_contact") or request.args.get("contact") or "").strip().lower()
     if not contact:
         return jsonify({"updates": []})
@@ -2307,7 +2268,7 @@ def index():
     conn.close()
 
     service_options = "\n".join(
-        f'<option value="{s["id"]}" data-cat="{html.escape(s["category"], quote=True)}" data-dur="{s["duration_min"]}">[{html.escape(s["category"])}] {html.escape(s["name"])} — {s["duration_min"]} min ({s["price"]:.0f}€)</option>'
+        f'<option value="{s["id"]}" data-cat="{s["category"]}" data-dur="{s["duration_min"]}">[{s["category"]}] {s["name"]} — {s["duration_min"]} min ({s["price"]:.0f}€)</option>'
         for s in services
     )
 
@@ -2316,7 +2277,7 @@ def index():
         cls = "alert-ok" if msg_type == "ok" else "alert-err"
         alert_html = f"""
         <div class="alert {cls}" id="clientAlertBox">
-          <span>{html.escape(msg)}</span>
+          <span>{msg}</span>
           <button type="button" class="dismiss-btn" onclick="this.parentElement.remove()">Hiq ✕</button>
         </div>
         """
@@ -2330,10 +2291,10 @@ def index():
             items += f"""
             <div style="display:flex; justify-content:space-between; align-items:center; padding:7px 0; border-bottom:1px solid var(--border); font-size:0.78rem;">
               <div>
-                <b>{html.escape(ca['service_name'] or 'Trajtim')}</b><br>
-                <span style="color:var(--muted);">📅 {html.escape(ca['appt_date'])} • ⏰ {html.escape(ca['start_time'])}</span>
+                <b>{ca['service_name'] or 'Trajtim'}</b><br>
+                <span style="color:var(--muted);">📅 {ca['appt_date']} • ⏰ {ca['start_time']}</span>
               </div>
-              <span class="badge {b_cls}">{html.escape(st)}</span>
+              <span class="badge {b_cls}">{st}</span>
             </div>
             """
         client_appts_html = f"""
@@ -2352,17 +2313,17 @@ def index():
               <b style="color:#72091d; font-size:1rem;">🔐 Shëno passwordin e ri</b>
             </div>
             <p style="margin:0 0 10px; font-size:0.78rem; color:var(--muted); line-height:1.45;">
-              Llogaria: <b>{html.escape(pending_reset_client['contact_value'])}</b><br>
+              Llogaria: <b>{pending_reset_client['contact_value']}</b><br>
               Shënoni passwordin e ri për të hyrë në llogarinë tuaj.
             </p>
             <form method="POST">
               <input type="hidden" name="post_mode" value="client_set_new_password">
               <input type="hidden" name="reset_client_id" value="{pending_reset_client['id']}">
-              <input type="hidden" name="reset_token" value="{html.escape(pending_reset_client['reset_token'], quote=True)}">
+              <input type="hidden" name="reset_token" value="{pending_reset_client['reset_token']}">
               <label for="new_client_password">Shëno passwordin e ri</label>
-              <input type="password" name="new_client_password" id="new_client_password" placeholder="Shkruani passwordin e ri..." required autofocus>
+              <input type="password" name="new_client_password" id="new_client_password" required autofocus>
               <label for="confirm_client_password">Konfirmo passwordin e ri</label>
-              <input type="password" name="confirm_client_password" id="confirm_client_password" placeholder="Përsëritni passwordin e ri..." required>
+              <input type="password" name="confirm_client_password" id="confirm_client_password" required>
               <button type="submit" class="btn-3d btn-vishnje-3d" style="width:100%; margin-top:12px;">
                 Ruaj Passwordin e Ri &amp; Kyçu
               </button>
@@ -2371,12 +2332,11 @@ def index():
         </div>
         """
 
-    client_login_card = ""
     if is_client_logged_in:
         client_login_card = f"""
         <div class="card-3d" style="padding:10px 12px; background:#fff9fb;">
           <div style="font-size:0.78rem; color:var(--vishnje-dark);">
-            <b>👤 Klienti i kyçur:</b> {html.escape(saved_client_contact)}
+            <b>👤 Klienti i kyçur:</b> {saved_client_contact}
           </div>
           <div style="font-size:0.7rem; color:var(--muted); margin-top:2px;">
             Njoftimet me zë, vibrim dhe banner janë aktive për statusin e terminit tuaj.
@@ -2398,7 +2358,7 @@ def index():
             <input type="text" name="auth_contact" id="auth_contact" placeholder="p.sh. sara@email.com ose @sara.beauty" required>
 
             <label for="auth_password">Password</label>
-            <input type="password" name="auth_password" id="auth_password" placeholder="Shkruani passwordin..." required>
+            <input type="password" name="auth_password" id="auth_password" required>
 
             <div class="row-2">
               <div>
@@ -2468,11 +2428,14 @@ def index():
         <div class="install-prompt-box" id="pwaInstallBanner" style="display:flex;">
           <div style="font-size:0.76rem; color:var(--vishnje-dark); line-height:1.3;">
             <b>📲 Instalo Grande Studio</b><br>
-            Shtoje në ekranin kryesor (Wi-Fi ose 5G)!
+            Shtoje në ekranin kryesor &amp; aktivizo njoftimet!
           </div>
-          <button type="button" id="pwaInstallBtn" class="btn-3d btn-vishnje-3d" style="padding:7px 11px; font-size:0.75rem; white-space:nowrap;">
-            Instalo Tani
-          </button>
+          <div style="display:flex; gap:6px;">
+            <button type="button" onclick="autoEnableNotificationsAndPush(); triggerLockScreenAlertFeedback([250, 90, 250]);" class="btn-3d btn-ghost-3d" style="color:var(--vishnje); border-color:#f43f5e; background:#fff;">🔔</button>
+            <button type="button" id="pwaInstallBtn" class="btn-3d btn-vishnje-3d" style="padding:7px 11px; font-size:0.75rem; white-space:nowrap;">
+              Instalo
+            </button>
+          </div>
         </div>
 
         <div class="combo-banner">
@@ -2536,11 +2499,11 @@ def index():
               <div class="row-2">
                 <div>
                   <label for="client_contact">Email ose Instagram</label>
-                  <input type="text" name="client_contact" id="client_contact" value="{html.escape(saved_client_contact, quote=True)}" placeholder="p.sh. sara@email.com ose @sara.beauty" required>
+                  <input type="text" name="client_contact" id="client_contact" value="{saved_client_contact}" placeholder="p.sh. sara@email.com ose @sara.beauty" required>
                 </div>
                 <div>
                   <label for="client_phone">Numri i Telefonit</label>
-                  <input type="tel" name="client_phone" id="client_phone" value="{html.escape(saved_client_phone, quote=True)}" placeholder="p.sh. +383 44 ..." required>
+                  <input type="tel" name="client_phone" id="client_phone" value="{saved_client_phone}" placeholder="p.sh. +383 44 ..." required>
                 </div>
               </div>
 
@@ -2588,8 +2551,8 @@ def index():
           <div class="card-3d">
             <h2>Orari &amp; Standardet — Grande Studio</h2>
             <p style="margin:0; color:var(--muted); font-size:0.84rem; line-height:1.55;">
-              • <b>Orari i rezervimeve:</b> {html.escape(w_start)} – {html.escape(w_end)} (llogaritja e kohëzgjatjes bëhet automatikisht).<br>
-              • <b>Higjiena &amp; Sterilizimi:</b> {html.escape(hygiene_note)}<br>
+              • <b>Orari i rezervimeve:</b> {w_start} – {w_end} (llogaritja e kohëzgjatjes bëhet automatikisht).<br>
+              • <b>Higjiena &amp; Sterilizimi:</b> {hygiene_note}<br>
               • <b>Instagram:</b> <a href="{IG_WEB_URL}" data-ig-app="{IG_APP_URL}" data-ig-web="{IG_WEB_URL}" onclick="openInstagramProfile(event)" style="color:var(--vishnje);font-weight:700;">@{IG_USERNAME}</a>
             </p>
           </div>
@@ -2668,7 +2631,6 @@ def index():
           }});
         }}
 
-        // Rikthen tabin e zgjedhur nga klienti pa ndërhyrë në klikime
         try {{
           const urlParams = new URLSearchParams(window.location.search);
           const forcedTab = urlParams.get('tab');
@@ -2760,13 +2722,10 @@ def index():
             return;
           }}
           if (clientContactInput && clientContactInput.value) {{
-            const cVal = clientContactInput.value.trim().toLowerCase();
-            try {{ localStorage.setItem('gs_client_contact', cVal); }} catch (err) {{}}
-            autoEnableNotificationsAndPush(cVal);
+            try {{ localStorage.setItem('gs_client_contact', clientContactInput.value.trim().toLowerCase()); }} catch (err) {{}}
           }}
         }});
 
-        // Kontrollon çdo 5 sekonda nëse admini e ka konfirmuar ose anuluar terminin e klientit
         setInterval(async () => {{
           try {{
             const c = (PUSH_CLIENT_CONTACT || localStorage.getItem('gs_client_contact') || '').trim();
@@ -2776,8 +2735,7 @@ def index():
             const data = await res.json();
             if (data.updates && data.updates.length > 0) {{
               const u = data.updates[0];
-              playAutoAlertSound();
-              if (navigator.vibrate) navigator.vibrate([350, 150, 350, 150, 450]);
+              triggerLockScreenAlertFeedback([400, 140, 400, 140, 500]);
 
               const banner = document.getElementById('clientLiveToastBanner');
               const titleEl = document.getElementById('clientLiveToastTitle');
@@ -2792,7 +2750,7 @@ def index():
               banner.style.display = 'block';
             }}
           }} catch (e) {{}}
-        }}, 5000);
+        }}, 8000);
 
         loadSlots();
       </script>
@@ -2845,7 +2803,7 @@ def admin_login():
                 session["admin_logged_in"] = True
                 return redirect(url_for("admin_panel"))
 
-        alert_html = f'<div class="alert alert-err"><span>{html.escape(err)}</span><button type="button" class="dismiss-btn" onclick="this.parentElement.remove()">Hiq ✕</button></div>' if err else ""
+        alert_html = f'<div class="alert alert-err"><span>{err}</span><button type="button" class="dismiss-btn" onclick="this.parentElement.remove()">Hiq ✕</button></div>' if err else ""
         inner = f"""
           <header>
             <div class="header-inner">
@@ -2853,9 +2811,7 @@ def admin_login():
                 <h1 class="brand-title">GRANDE STUDIO</h1>
                 <p class="brand-sub">Regjistrim Admin</p>
               </div>
-              <div class="header-mid">
-                {ig_nav_html}
-              </div>
+              <div class="header-mid">{ig_nav_html}</div>
               <div class="header-actions">
                 <a href="{url_for('index')}" class="btn-3d btn-ghost-3d">← Klienti</a>
               </div>
@@ -2865,22 +2821,14 @@ def admin_login():
             {alert_html}
             <div class="card-3d">
               <h2>Regjistrimi i Pronarit (Admin)</h2>
-              <p style="margin:0 0 10px; font-size:0.8rem; color:var(--muted); line-height:1.4;">
-                Regjistroni emailin dhe fjalëkalimin tuaj. Emaili shërben që në rast harrese të fjalëkalimit, resetimi të dërgohet direkt në emailin tuaj.
-              </p>
               <form method="POST">
                 <label for="reg_email">Emaili i Pronarit</label>
-                <input type="email" name="reg_email" id="reg_email" placeholder="p.sh. pronari@grandestudio.com" required>
-
+                <input type="email" name="reg_email" id="reg_email" required>
                 <label for="reg_password">Fjalëkalimi</label>
                 <input type="password" name="reg_password" id="reg_password" required>
-
                 <label for="reg_password_confirm">Konfirmo Fjalëkalimin</label>
                 <input type="password" name="reg_password_confirm" id="reg_password_confirm" required>
-
-                <button type="submit" class="btn-3d btn-vishnje-3d" style="width:100%; margin-top:14px;">
-                  Ruaj Llogarinë &amp; Hyj
-                </button>
+                <button type="submit" class="btn-3d btn-vishnje-3d" style="width:100%; margin-top:14px;">Ruaj Llogarinë &amp; Hyj</button>
               </form>
             </div>
           </div>
@@ -2903,8 +2851,7 @@ def admin_login():
             record_failed_login(client_ip)
             err = "Emaili ose fjalëkalimi është i pasaktë."
 
-    err_html = f'<div class="alert alert-err"><span>{html.escape(err)}</span><button type="button" class="dismiss-btn" onclick="this.parentElement.remove()">Hiq ✕</button></div>' if err else ""
-
+    err_html = f'<div class="alert alert-err"><span>{err}</span><button type="button" class="dismiss-btn" onclick="this.parentElement.remove()">Hiq ✕</button></div>' if err else ""
     inner = f"""
       <header>
         <div class="header-inner">
@@ -2912,9 +2859,7 @@ def admin_login():
             <h1 class="brand-title">GRANDE STUDIO</h1>
             <p class="brand-sub">Hyrja e pronarit</p>
           </div>
-          <div class="header-mid">
-            {ig_nav_html}
-          </div>
+          <div class="header-mid">{ig_nav_html}</div>
           <div class="header-actions">
             <a href="{url_for('index')}" class="btn-3d btn-ghost-3d">← Klienti</a>
             <a href="{url_for('admin_reset_password')}" class="btn-3d btn-ghost-3d">🔑 Reset password</a>
@@ -2928,13 +2873,9 @@ def admin_login():
           <form method="POST">
             <label for="email">Emaili i Regjistruar</label>
             <input type="email" name="email" id="email" required>
-
             <label for="password">Fjalëkalimi</label>
             <input type="password" name="password" id="password" required>
-
-            <button type="submit" class="btn-3d btn-vishnje-3d" style="width:100%; margin-top:14px;">
-              Kyçu
-            </button>
+            <button type="submit" class="btn-3d btn-vishnje-3d" style="width:100%; margin-top:14px;">Kyçu</button>
           </form>
         </div>
       </div>
@@ -2969,7 +2910,6 @@ def admin_reset_password():
             conn.commit()
             conn.close()
             session.pop("admin_logged_in", None)
-
             sent, info_txt = send_reset_email(acc["email"], new_pwd)
             msg = info_txt
             msg_type = "ok" if sent else "err"
@@ -2977,7 +2917,7 @@ def admin_reset_password():
     alert_html = ""
     if msg:
         cls = "alert-ok" if msg_type == "ok" else "alert-err"
-        alert_html = f'<div class="alert {cls}"><span>{html.escape(msg)}</span><button type="button" class="dismiss-btn" onclick="this.parentElement.remove()">Hiq ✕</button></div>'
+        alert_html = f'<div class="alert {cls}"><span>{msg}</span><button type="button" class="dismiss-btn" onclick="this.parentElement.remove()">Hiq ✕</button></div>'
 
     inner = f"""
       <header>
@@ -2986,9 +2926,7 @@ def admin_reset_password():
             <h1 class="brand-title">GRANDE STUDIO</h1>
             <p class="brand-sub">Reset fjalëkalimi</p>
           </div>
-          <div class="header-mid">
-            {ig_nav_html}
-          </div>
+          <div class="header-mid">{ig_nav_html}</div>
           <div class="header-actions">
             <a href="{url_for('index')}" class="btn-3d btn-ghost-3d">← Klienti</a>
             <a href="{url_for('admin_login')}" class="btn-3d btn-ghost-3d">🔒 Admin</a>
@@ -2999,15 +2937,10 @@ def admin_reset_password():
         {alert_html}
         <div class="card-3d">
           <h2>Reset Password në Email</h2>
-          <p style="margin:0 0 10px; font-size:0.8rem; color:var(--muted); line-height:1.4;">
-            Shkruani emailin që keni regjistruar si pronar. Fjalëkalimi i ri do të gjenerohet dhe do të dërgohet në atë email.
-          </p>
           <form method="POST">
             <label for="reset_email">Emaili i Regjistruar</label>
             <input type="email" name="reset_email" id="reset_email" required>
-            <button type="submit" class="btn-3d btn-vishnje-3d" style="width:100%; margin-top:14px;">
-              Dërgo Fjalëkalimin e Ri në Email
-            </button>
+            <button type="submit" class="btn-3d btn-vishnje-3d" style="width:100%; margin-top:14px;">Dërgo Fjalëkalimin e Ri në Email</button>
           </form>
         </div>
       </div>
@@ -3026,6 +2959,10 @@ def admin_logout():
 def admin_panel():
     init_db()
     acc = get_admin_account()
+    if acc is None:
+        session.clear()
+        return redirect(url_for("admin_login"))
+
     ig_nav_html = get_ig_nav_button_html()
     settings = get_salon_settings()
     conn = get_db()
@@ -3072,13 +3009,11 @@ def admin_panel():
                 cur.execute("UPDATE appointments SET is_new = 0 WHERE id = ?", (appt_id,))
                 conn.commit()
                 feedback_msg = "Njoftimi u hoq."
-                feedback_type = "ok"
 
         elif action == "mark_all_seen":
             cur.execute("UPDATE appointments SET is_new = 0 WHERE is_new = 1")
             conn.commit()
             feedback_msg = "Të gjitha njoftimet u hoqën."
-            feedback_type = "ok"
 
         elif action == "change_password":
             curr_pwd = request.form.get("current_password", "")
@@ -3102,37 +3037,25 @@ def admin_panel():
                 conn.commit()
                 acc = get_admin_account()
                 feedback_msg = "Fjalëkalimi u ndryshua dhe u ruajt automatikisht."
-                feedback_type = "ok"
 
         elif action == "update_service":
             svc_id = request.form.get("svc_id", type=int)
             s_cat = request.form.get("s_cat", "Thonj").strip()
             s_name = request.form.get("s_name", "").strip()
-            raw_dur = request.form.get("s_dur", "").strip()
-            raw_price = request.form.get("s_price", "").strip()
+            s_dur = request.form.get("s_dur", type=int) or 60
+            s_price = request.form.get("s_price", type=float) or 0.0
             s_desc = request.form.get("s_desc", "").strip()
             if svc_id and s_name:
-                cur.execute("SELECT duration_min, price FROM services WHERE id = ?", (svc_id,))
-                prev_svc = cur.fetchone()
-                try:
-                    s_dur = int(raw_dur) if raw_dur else (prev_svc["duration_min"] if prev_svc else 60)
-                except Exception:
-                    s_dur = prev_svc["duration_min"] if prev_svc else 60
-                try:
-                    s_price = float(raw_price) if raw_price else (prev_svc["price"] if prev_svc else 0.0)
-                except Exception:
-                    s_price = prev_svc["price"] if prev_svc else 0.0
                 cur.execute(
                     """
                     UPDATE services
                     SET category = ?, name = ?, duration_min = ?, price = ?, description = ?
                     WHERE id = ?
                     """,
-                    (s_cat, s_name, max(15, s_dur), max(0.0, s_price), s_desc, svc_id),
+                    (s_cat, s_name, s_dur, s_price, s_desc, svc_id),
                 )
                 conn.commit()
                 feedback_msg = f"Shërbimi '{s_name}' u ruajt automatikisht."
-                feedback_type = "ok"
 
         elif action == "add_service":
             s_cat = request.form.get("s_cat", "Thonj").strip()
@@ -3147,7 +3070,6 @@ def admin_panel():
                 )
                 conn.commit()
                 feedback_msg = f"Shërbimi i ri '{s_name}' u shtua dhe u ruajt."
-                feedback_type = "ok"
 
         elif action == "delete_service":
             svc_id = request.form.get("svc_id", type=int)
@@ -3155,31 +3077,25 @@ def admin_panel():
                 cur.execute("DELETE FROM services WHERE id = ?", (svc_id,))
                 conn.commit()
                 feedback_msg = "Shërbimi u hoq."
-                feedback_type = "ok"
 
         elif action == "block_slot":
             b_date = request.form.get("block_date", today_str)
             b_start = request.form.get("block_start", "09:00")
             b_end = request.form.get("block_end", "10:00")
             b_reason = request.form.get("block_reason", "Bllokuar nga Grande Studio").strip() or "Bllokuar"
-            if time_to_min(b_start) >= time_to_min(b_end):
-                feedback_msg = "Ora e fillimit duhet të jetë më e vogël se ora e mbarimit."
-                feedback_type = "err"
-            else:
-                cur.execute("SELECT id FROM services LIMIT 1")
-                first_svc = cur.fetchone()
-                svc_id = first_svc["id"] if first_svc else None
-                cur.execute(
-                    """
-                    INSERT INTO appointments
-                    (client_name, client_phone, client_contact, service_id, appt_date, start_time, end_time, notes, status, is_new, client_notified, created_at)
-                    VALUES (?, '-', '', ?, ?, ?, ?, ?, 'Bllokuar', 0, 1, ?)
-                    """,
-                    (b_reason, svc_id, b_date, b_start, b_end, "Orar i bllokuar", datetime.now().isoformat()),
-                )
-                conn.commit()
-                feedback_msg = "Orari u bllokua dhe u ruajt automatikisht."
-                feedback_type = "ok"
+            cur.execute("SELECT id FROM services LIMIT 1")
+            first_svc = cur.fetchone()
+            svc_id = first_svc["id"] if first_svc else None
+            cur.execute(
+                """
+                INSERT INTO appointments
+                (client_name, client_phone, client_contact, service_id, appt_date, start_time, end_time, notes, status, is_new, client_notified, created_at)
+                VALUES (?, '-', '', ?, ?, ?, ?, ?, 'Bllokuar', 0, 1, ?)
+                """,
+                (b_reason, svc_id, b_date, b_start, b_end, "Orar i bllokuar", datetime.now().isoformat()),
+            )
+            conn.commit()
+            feedback_msg = "Orari u bllokua dhe u ruajt automatikisht."
 
         elif action == "set_status":
             appt_id = request.form.get("appt_id", type=int)
@@ -3221,7 +3137,6 @@ def admin_panel():
                         )
 
                 feedback_msg = f"Termini u {new_status.lower()} dhe klienti u njoftua!"
-                feedback_type = "ok"
 
         elif action == "delete_appt":
             appt_id = request.form.get("appt_id", type=int)
@@ -3229,7 +3144,6 @@ def admin_panel():
                 cur.execute("DELETE FROM appointments WHERE id = ?", (appt_id,))
                 conn.commit()
                 feedback_msg = "Termini u fshi."
-                feedback_type = "ok"
 
     cur.execute("SELECT * FROM clients ORDER BY id DESC")
     registered_clients = cur.fetchall()
@@ -3264,16 +3178,16 @@ def admin_panel():
         for rc in registered_clients:
             badge_channel = "📧 Email" if rc["contact_type"] == "email" else "📸 Instagram"
             pending_badge = '<span class="badge-new-live" style="font-size:0.62rem; margin-left:5px;">Në pritje të passwordit të ri</span>' if rc["reset_pending"] == 1 else ""
-            phone_txt = f" • Tel: {html.escape(rc['client_phone'])}" if rc["client_phone"] else ""
-            name_txt = f" ({html.escape(rc['full_name'])})" if rc["full_name"] and rc["full_name"] != rc["contact_value"] else ""
+            phone_txt = f" • Tel: {rc['client_phone']}" if rc["client_phone"] else ""
+            name_txt = f" ({rc['full_name']})" if rc["full_name"] and rc["full_name"] != rc["contact_value"] else ""
             registered_clients_html += f"""
             <div class="client-list-item" onclick="selectRegisteredClient({rc['id']}, this)">
               <div style="display:flex; justify-content:space-between; align-items:center;">
-                <b style="font-size:0.84rem; color:var(--vishnje-dark);">{html.escape(rc['contact_value'])}{name_txt}</b>
+                <b style="font-size:0.84rem; color:var(--vishnje-dark);">{rc['contact_value']}{name_txt}</b>
                 <span class="svc-tag">{badge_channel}</span>
               </div>
               <div style="font-size:0.72rem; color:var(--muted); margin-top:3px;">
-                Regjistruar: {html.escape(rc['created_at'][:10])}{phone_txt} {pending_badge}
+                Regjistruar: {rc['created_at'][:10]}{phone_txt} {pending_badge}
               </div>
               <form method="POST" class="refresh-pwd-form" style="display:none; margin-top:8px;" onclick="event.stopPropagation();">
                 <input type="hidden" name="action" value="refresh_client_password">
@@ -3291,9 +3205,9 @@ def admin_panel():
     if external_reset_link:
         ext_link_banner = f"""
         <div style="background:#fff0f4; border:1px solid #fda4af; border-radius:10px; padding:8px 10px; margin-bottom:10px; font-size:0.76rem;">
-          <b>Kanali: {html.escape(external_reset_label)}</b><br>
-          <a href="{html.escape(external_reset_link, quote=True)}" target="_blank" rel="noopener noreferrer" style="color:#be123c; font-weight:800; text-decoration:underline;">
-            ↗ Hap direkt {html.escape(external_reset_label)} për t'ia dërguar klientit
+          <b>Kanali: {external_reset_label}</b><br>
+          <a href="{external_reset_link}" target="_blank" rel="noopener noreferrer" style="color:#be123c; font-weight:800; text-decoration:underline;">
+            ↗ Hap direkt {external_reset_label} për t'ia dërguar klientit
           </a>
         </div>
         """
@@ -3302,19 +3216,19 @@ def admin_panel():
     if new_appts:
         cards = ""
         for na in new_appts:
-            notes_line = f"<div style='font-size:0.76rem; color:#881337; margin-top:4px;'>📝 <i>{html.escape(na['notes'])}</i></div>" if na["notes"] else ""
+            notes_line = f"<div style='font-size:0.76rem; color:#881337; margin-top:4px;'>📝 <i>{na['notes']}</i></div>" if na["notes"] else ""
             cards += f"""
             <div class="new-booking-card" id="newBookingCard_{na['id']}">
               <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
                 <span class="badge-new-live">🔔 NJOFTIM I RI</span>
-                <span style="font-size:0.78rem; font-weight:800; color:#9f1239;">{html.escape(na['appt_date'])} • {html.escape(na['start_time'])} - {html.escape(na['end_time'])}</span>
+                <span style="font-size:0.78rem; font-weight:800; color:#9f1239;">{na['appt_date']} • {na['start_time']} - {na['end_time']}</span>
               </div>
-              <div style="font-size:0.95rem; font-weight:800; color:#4c0519;">{html.escape(na['client_name'])}</div>
+              <div style="font-size:0.95rem; font-weight:800; color:#4c0519;">{na['client_name']}</div>
               <div style="font-size:0.82rem; font-weight:700; color:#881337; margin-top:2px;">
-                📞 <a href="tel:{html.escape(na['client_phone'], quote=True)}" style="color:#be123c; text-decoration:underline;">{html.escape(na['client_phone'])}</a>
+                📞 <a href="tel:{na['client_phone']}" style="color:#be123c; text-decoration:underline;">{na['client_phone']}</a>
               </div>
               <div style="font-size:0.8rem; color:#261217; margin-top:4px;">
-                💅 <b>[{html.escape(na['category'] or '-')}] {html.escape(na['service_name'] or '-')}</b> ({na['price'] or 0:.0f}€)
+                💅 <b>[{na['category'] or '-'}] {na['service_name'] or '-'}</b> ({na['price'] or 0:.0f}€)
               </div>
               {notes_line}
               <div style="display:grid; grid-template-columns: 1fr 1fr; gap:6px; margin-top:10px;">
@@ -3322,17 +3236,13 @@ def admin_panel():
                   <input type="hidden" name="action" value="set_status">
                   <input type="hidden" name="appt_id" value="{na['id']}">
                   <input type="hidden" name="status" value="Konfirmuar">
-                  <button type="submit" class="btn-3d btn-confirm-3d" style="width:100%;">
-                    ✅ Konfirmo
-                  </button>
+                  <button type="submit" class="btn-3d btn-confirm-3d" style="width:100%;">✅ Konfirmo</button>
                 </form>
                 <form method="POST">
                   <input type="hidden" name="action" value="set_status">
                   <input type="hidden" name="appt_id" value="{na['id']}">
                   <input type="hidden" name="status" value="Anuluar">
-                  <button type="submit" class="btn-3d btn-cancel-3d" style="width:100%;">
-                    ❌ Anulo
-                  </button>
+                  <button type="submit" class="btn-3d btn-cancel-3d" style="width:100%;">❌ Anulo</button>
                 </form>
               </div>
             </div>
@@ -3356,14 +3266,7 @@ def admin_panel():
         is_new = a["is_new"] == 1 and a["status"] in ("Në Pritje", "Konfirmuar")
         row_cls = "row-is-new" if is_new else ""
         new_tag = '<span class="badge-new-live" style="font-size:0.6rem; padding:1px 5px; margin-bottom:3px;">I RI</span><br>' if is_new else ""
-        if a["status"] == "Konfirmuar":
-            badge_cls = "b-ok"
-        elif a["status"] == "Në Pritje":
-            badge_cls = "b-wait"
-        elif a["status"] == "Bllokuar":
-            badge_cls = "b-blk"
-        else:
-            badge_cls = "b-can"
+        badge_cls = "b-ok" if a["status"] == "Konfirmuar" else ("b-wait" if a["status"] == "Në Pritje" else ("b-blk" if a["status"] == "Bllokuar" else "b-can"))
 
         confirm_btn = ""
         if a["status"] != "Konfirmuar":
@@ -3378,10 +3281,10 @@ def admin_panel():
 
         rows_html += f"""
         <tr class="{row_cls}">
-          <td>{new_tag}<b>{html.escape(a["appt_date"])}</b><br>{html.escape(a["start_time"])}-{html.escape(a["end_time"])}</td>
-          <td><b>{html.escape(a["client_name"])}</b><br><a href="tel:{html.escape(a["client_phone"], quote=True)}" style="color:#6e4e57; text-decoration:none;">{html.escape(a["client_phone"])}</a></td>
-          <td><span class="svc-tag">{html.escape(a["category"] or "-")}</span><br><b>{html.escape(a["service_name"] or "-")}</b></td>
-          <td><span class="badge {badge_cls}">{html.escape(a["status"])}</span></td>
+          <td>{new_tag}<b>{a["appt_date"]}</b><br>{a["start_time"]}-{a["end_time"]}</td>
+          <td><b>{a["client_name"]}</b><br><a href="tel:{a["client_phone"]}" style="color:#6e4e57; text-decoration:none;">{a["client_phone"]}</a></td>
+          <td><span class="svc-tag">{a["category"] or "-"}</span><br><b>{a["service_name"] or "-"}</b></td>
+          <td><span class="badge {badge_cls}">{a["status"]}</span></td>
           <td>
             {confirm_btn}
             <form method="POST" style="display:inline;">
@@ -3425,12 +3328,12 @@ def admin_panel():
                 <input type="number" name="s_price" value="{s['price']:.2f}" min="0" step="0.5" required>
               </div>
             </div>
-            <label>Emri i Shërbimit</label>
-            <input type="text" name="s_name" value="{html.escape(s['name'], quote=True)}" required>
+            <label>Emri i shërbimit</label>
+            <input type="text" name="s_name" value="{s['name']}" required>
             <label>Kohëzgjatja (minuta)</label>
             <input type="number" name="s_dur" value="{s['duration_min']}" min="15" step="15" required>
             <label>Përshkrimi</label>
-            <input type="text" name="s_desc" value="{html.escape(s['description'] or '', quote=True)}">
+            <input type="text" name="s_desc" value="{s['description'] or ''}">
           </form>
           <form method="POST" style="margin-top:6px;">
             <input type="hidden" name="action" value="delete_service">
@@ -3445,7 +3348,7 @@ def admin_panel():
         cls = "alert-ok" if feedback_type == "ok" else "alert-err"
         alert_html = f"""
         <div class="alert {cls}">
-          <span>{html.escape(feedback_msg)}</span>
+          <span>{feedback_msg}</span>
           <button type="button" class="dismiss-btn" onclick="this.parentElement.remove()">Hiq ✕</button>
         </div>
         """
@@ -3484,11 +3387,9 @@ def admin_panel():
         <div class="header-inner">
           <div>
             <h1 class="brand-title">GRANDE STUDIO</h1>
-            <p class="brand-sub">{html.escape(acc['email'])}</p>
+            <p class="brand-sub">{acc['email']}</p>
           </div>
-          <div class="header-mid">
-            {ig_nav_html}
-          </div>
+          <div class="header-mid">{ig_nav_html}</div>
           <div class="header-actions">
             <a href="{url_for('index')}" class="btn-3d btn-ghost-3d">← Klienti</a>
             <a href="{url_for('admin_reset_password')}" class="btn-3d btn-ghost-3d">🔑 Reset password</a>
@@ -3516,17 +3417,17 @@ def admin_panel():
           <div class="row-2">
             <div>
               <label for="cfg_work_start">Hapja e Orarit</label>
-              <input type="time" id="cfg_work_start" class="salon-cfg-input" value="{html.escape(w_start, quote=True)}">
+              <input type="time" id="cfg_work_start" class="salon-cfg-input" value="{w_start}">
             </div>
             <div>
               <label for="cfg_work_end">Mbyllja e Orarit</label>
-              <input type="time" id="cfg_work_end" class="salon-cfg-input" value="{html.escape(w_end, quote=True)}">
+              <input type="time" id="cfg_work_end" class="salon-cfg-input" value="{w_end}">
             </div>
           </div>
           <label for="cfg_slot_step">Hapi i Orareve (minuta)</label>
           <input type="number" id="cfg_slot_step" class="salon-cfg-input" value="{step_min}" min="15" step="15">
           <label for="cfg_hygiene_note">Shënimi i Higjienës &amp; Sterilizimit</label>
-          <input type="text" id="cfg_hygiene_note" class="salon-cfg-input" value="{html.escape(hygiene_note, quote=True)}">
+          <input type="text" id="cfg_hygiene_note" class="salon-cfg-input" value="{hygiene_note}">
         </div>
 
         {new_bookings_section}
@@ -3576,15 +3477,13 @@ def admin_panel():
             <input type="number" name="s_dur" value="60" min="15" step="15" required>
             <label>Përshkrim i shkurtër</label>
             <input type="text" name="s_desc" placeholder="p.sh. Rezultat natyral dhe afatgjatë">
-            <button type="submit" class="btn-3d btn-vishnje-3d" style="width:100%; margin-top:12px;">
-              Shto Shërbimin
-            </button>
+            <button type="submit" class="btn-3d btn-vishnje-3d" style="width:100%; margin-top:12px;">Shto Shërbimin</button>
           </form>
         </div>
 
         <div class="card-3d">
           <h2>✏️ Ndrysho ose Hiq Shërbimet Ekzistuese</h2>
-          {editable_services_html if editable_services_html else '<p style="font-size:0.82rem;color:var(--muted);">Nuk ka shërbime aktualisht. Shtoni një shërbim më lart.</p>'}
+          {editable_services_html if editable_services_html else '<p style="font-size:0.82rem;color:var(--muted);">Nuk ka shërbime aktualisht.</p>'}
         </div>
 
         <div class="card-3d">
@@ -3599,9 +3498,7 @@ def admin_panel():
             <input type="time" name="block_start" value="12:00" required>
             <label>Deri në orë</label>
             <input type="time" name="block_end" value="13:00" required>
-            <button type="submit" class="btn-3d btn-vishnje-3d" style="width:100%; margin-top:12px;">
-              Blloko Orarin
-            </button>
+            <button type="submit" class="btn-3d btn-vishnje-3d" style="width:100%; margin-top:12px;">Blloko Orarin</button>
           </form>
         </div>
 
@@ -3611,16 +3508,11 @@ def admin_panel():
             <input type="hidden" name="action" value="change_password">
             <label for="current_password">Fjalëkalimi Aktual</label>
             <input type="password" name="current_password" id="current_password" required>
-
             <label for="new_password">Fjalëkalimi i Ri</label>
             <input type="password" name="new_password" id="new_password" required>
-
             <label for="confirm_password">Konfirmo Fjalëkalimin e Ri</label>
             <input type="password" name="confirm_password" id="confirm_password" required>
-
-            <button type="submit" class="btn-3d btn-vishnje-3d" style="width:100%; margin-top:12px;">
-              Ndrysho Fjalëkalimin
-            </button>
+            <button type="submit" class="btn-3d btn-vishnje-3d" style="width:100%; margin-top:12px;">Ndrysho Fjalëkalimin</button>
           </form>
         </div>
       </div>
@@ -3707,10 +3599,6 @@ def admin_panel():
         const svcTimers = new Map();
         document.querySelectorAll('.auto-save-form').forEach((form, idx) => {{
           const triggerSave = () => {{
-            const nameVal = (form.querySelector('input[name="s_name"]')?.value || '').trim();
-            const priceVal = parseFloat(form.querySelector('input[name="s_price"]')?.value || '');
-            const durVal = parseInt(form.querySelector('input[name="s_dur"]')?.value || '', 10);
-            if (!nameVal || isNaN(priceVal) || isNaN(durVal)) return;
             if (svcTimers.has(idx)) clearTimeout(svcTimers.get(idx));
             const t = setTimeout(async () => {{
               try {{
@@ -3720,7 +3608,7 @@ def admin_panel():
                   saveIndicator.textContent = 'Shërbimi u ruajt automatikisht';
                 }}
               }} catch (e) {{}}
-            }}, 550);
+            }}, 450);
             svcTimers.set(idx, t);
           }};
           form.querySelectorAll('input, select').forEach(el => {{
@@ -3738,8 +3626,7 @@ def admin_panel():
               const newest = data.bookings[0];
               if (newest.id > lastKnownMaxId) {{
                 lastKnownMaxId = newest.id;
-                playAutoAlertSound();
-                if (navigator.vibrate) navigator.vibrate([400, 150, 400, 150, 500]);
+                triggerLockScreenAlertFeedback([450, 140, 450, 140, 550, 140, 450]);
 
                 const toast = document.getElementById('liveToastBanner');
                 const toastBody = document.getElementById('liveToastBody');
@@ -3753,7 +3640,7 @@ def admin_panel():
               }}
             }}
           }} catch (e) {{}}
-        }}, 5000);
+        }}, 8000);
       </script>
     """
     return render_iphone_shell("Paneli i Adminit — Grande Studio", inner, role_tag="admin")
