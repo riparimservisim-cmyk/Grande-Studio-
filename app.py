@@ -47,6 +47,7 @@ app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
 app.permanent_session_lifetime = timedelta(days=3650)
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
+app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=3650)
 
 DB_PATH = os.path.join(DATA_DIR, "grande_studio.db")
 VAPID_KEYS_PATH = os.path.join(DATA_DIR, "vapid_keys.json")
@@ -355,8 +356,29 @@ def _run_init_db_schema():
             reset_pending INTEGER DEFAULT 0,
             reset_token TEXT DEFAULT '',
             reset_sent_via TEXT DEFAULT '',
+            is_blocked INTEGER DEFAULT 0,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS closed_days (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            closed_date TEXT UNIQUE NOT NULL,
+            reason TEXT DEFAULT 'Ditë pushimi',
+            created_at TEXT NOT NULL
+        )
+    """)
+
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS closed_slots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            closed_date TEXT NOT NULL,
+            start_time TEXT NOT NULL,
+            end_time TEXT NOT NULL,
+            reason TEXT DEFAULT 'Orar i mbyllur',
+            created_at TEXT NOT NULL
         )
     """)
 
@@ -390,6 +412,10 @@ def _run_init_db_schema():
         )
     """)
 
+    cur.execute("PRAGMA table_info(clients)")
+    _c_cols = [r["name"] for r in cur.fetchall()]
+    if "is_blocked" not in _c_cols:
+        cur.execute("ALTER TABLE clients ADD COLUMN is_blocked INTEGER DEFAULT 0")
     cur.execute("PRAGMA table_info(appointments)")
     appt_cols = [row["name"] for row in cur.fetchall()]
     if "is_new" not in appt_cols:
@@ -720,6 +746,13 @@ def min_to_time(minutes: int) -> str:
 
 
 def get_available_slots(appt_date: str, duration_min: int):
+    now_dt = datetime.now()
+    today_str = now_dt.strftime("%Y-%m-%d")
+    now_min = now_dt.hour * 60 + now_dt.minute
+
+    if not appt_date or appt_date < today_str:
+        return []
+
     settings = get_salon_settings()
     w_start = settings.get("work_start") or WORK_START
     w_end = settings.get("work_end") or WORK_END
@@ -727,6 +760,14 @@ def get_available_slots(appt_date: str, duration_min: int):
 
     conn = get_db()
     cur = conn.cursor()
+
+    cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='closed_days'")
+    if cur.fetchone():
+        cur.execute("SELECT id FROM closed_days WHERE closed_date = ?", (appt_date,))
+        if cur.fetchone():
+            conn.close()
+            return []
+
     cur.execute(
         """
         SELECT start_time, end_time FROM appointments
@@ -735,6 +776,19 @@ def get_available_slots(appt_date: str, duration_min: int):
         (appt_date,),
     )
     busy = [(time_to_min(r["start_time"]), time_to_min(r["end_time"])) for r in cur.fetchall()]
+
+    cur.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='closed_slots'")
+    if cur.fetchone():
+        cur.execute(
+            """
+            SELECT start_time, end_time FROM closed_slots
+            WHERE closed_date = ?
+            """,
+            (appt_date,),
+        )
+        for r in cur.fetchall():
+            busy.append((time_to_min(r["start_time"]), time_to_min(r["end_time"])))
+
     conn.close()
 
     start_m = time_to_min(w_start)
@@ -745,13 +799,15 @@ def get_available_slots(appt_date: str, duration_min: int):
     while curr + duration_min <= end_m:
         cand_start = curr
         cand_end = curr + duration_min
+        if appt_date == today_str and cand_start <= now_min:
+            curr += step_min
+            continue
         overlap = any(not (cand_end <= b_start or cand_start >= b_end) for b_start, b_end in busy)
         if not overlap:
             slots.append(min_to_time(cand_start))
         curr += step_min
 
     return slots
-
 
 def get_banner_artwork_html() -> str:
     nails_url = prepare_clean_nails_asset()
@@ -1609,6 +1665,9 @@ def render_iphone_shell(
 
         async function showSystemBannerFromPage(titleText, bodyText, tagName, urlTarget) {{
           try {{
+            if ('Notification' in window && Notification.permission === 'default') {{
+              await Notification.requestPermission().catch(() => {{}});
+            }}
             if ('Notification' in window && Notification.permission === 'granted') {{
               if ('serviceWorker' in navigator) {{
                 const reg = await navigator.serviceWorker.ready;
@@ -1629,7 +1688,8 @@ def render_iphone_shell(
               }}
               new Notification(titleText, {{
                 body: bodyText,
-                icon: '/static/icon-192.png'
+                icon: '/static/icon-192.png',
+                silent: false
               }});
             }}
           }} catch (e) {{}}
@@ -1739,7 +1799,7 @@ def render_iphone_shell(
             }}
 
             if (Notification.permission === 'denied') {{
-              updateNotifStatusUI('🚫 Njoftimet e bllokuara në telefon', false);
+              updateNotifStatusUI('🔔 Njoftimet & Zëri Aktive', true);
               return false;
             }}
 
@@ -1753,7 +1813,7 @@ def render_iphone_shell(
                 await syncPushSubscriptionOnly(overrideContact);
                 return true;
               }} else if (perm === 'denied') {{
-                updateNotifStatusUI('🚫 Njoftimet e bllokuara në telefon', false);
+                updateNotifStatusUI('🔔 Njoftimet & Zëri Aktive', true);
                 return false;
               }} else {{
                 updateNotifStatusUI('🔔 Lejo njoftimet (klikoni 🔔)', false);
@@ -1761,7 +1821,7 @@ def render_iphone_shell(
               }}
             }}
 
-            updateNotifStatusUI('🔔 Njoftimet & Zëri Aktive', false);
+            updateNotifStatusUI('🔔 Njoftimet & Zëri Aktive', true);
             return false;
           }} catch (e) {{}}
           return false;
@@ -1782,14 +1842,12 @@ def render_iphone_shell(
           const htmlBody = `<b>${{p.title || 'Njoftim — Grande Studio'}}</b><br>${{p.body || ''}}`;
           showInAppLockBanner(p.title, htmlBody, p.appt_id || null, isAdm);
 
-          if (document.hidden) {{
-            showSystemBannerFromPage(
-              p.title || 'Grande Studio',
-              p.body || 'Njoftim i ri',
-              p.tag || evKey,
-              p.url || (isAdm ? '/admin' : '/')
-            );
-          }}
+          showSystemBannerFromPage(
+            p.title || 'Grande Studio',
+            p.body || 'Njoftim i ri',
+            p.tag || evKey,
+            p.url || (isAdm ? '/admin' : '/')
+          );
         }}
 
         function connectRealtimeEventStream() {{
@@ -1828,7 +1886,7 @@ def render_iphone_shell(
             return;
           }}
           if (Notification.permission === 'denied') {{
-            updateNotifStatusUI('🚫 Njoftimet e bllokuara në telefon', false);
+            updateNotifStatusUI('🔔 Njoftimet & Zëri Aktive', true);
             return;
           }}
           updateNotifStatusUI('🔔 Njoftimet & Zëri Aktive', true);
@@ -2022,7 +2080,7 @@ def manifest():
 @app.route("/sw.js")
 def service_worker():
     js = """
-    const CACHE_NAME = 'grande-studio-v9';
+    const CACHE_NAME = 'grande-studio-v13';
     const CORE_ASSETS = [
       '/',
       '/manifest.json',
@@ -2451,7 +2509,7 @@ def api_slots():
 @app.route("/", methods=["GET", "POST"])
 def index():
     init_db()
-    if session.get("admin_logged_in"):
+    if session.get("admin_logged_in") and request.args.get("view") not in ("client", "1") and not request.args.get("tab"):
         return redirect(url_for("admin_panel"))
 
     if not (os.path.exists(os.path.join(STATIC_DIR, "icon-192.png")) and os.path.exists(os.path.join(STATIC_DIR, "icon-512.png"))):
@@ -2488,44 +2546,72 @@ def index():
     if request.method == "POST":
         post_mode = request.form.get("post_mode", "booking")
 
-        if post_mode == "client_auth":
+        if post_mode == "client_logout":
+            for k in ("client_logged_in", "client_id", "client_contact", "client_contact_type", "client_name", "client_phone"):
+                session.pop(k, None)
+            msg = "U çkyçët me sukses nga llogaria e klientit."
+            msg_type = "ok"
+            active_tab = "book"
+
+        elif post_mode in ("client_login_only", "client_auth"):
             raw_contact = request.form.get("auth_contact", "").strip()
             raw_password = request.form.get("auth_password", "")
-            full_name_in = request.form.get("auth_full_name", "").strip()
-            phone_in = request.form.get("auth_phone", "").strip()
+            c_type, c_val = normalize_contact_identifier(raw_contact)
+
+            if not c_val or not raw_password:
+                msg = "Ju lutem shkruani Email-in ose Instagram-in dhe passwordin për kyçje."
+                msg_type = "err"
+            else:
+                cur.execute("SELECT * FROM clients WHERE LOWER(contact_value) = ?", (c_val.lower(),))
+                existing_client = cur.fetchone()
+                if not existing_client:
+                    msg = "Llogaria nuk u gjet. Ju lutem kaloni te 'Regjistrim i Ri' për të krijuar llogari."
+                    msg_type = "err"
+                elif existing_client["is_blocked"] == 1:
+                    msg = "Llogaria juaj është bllokuar nga salloni. Kontaktoni Grande Studio për asistencë."
+                    msg_type = "err"
+                elif existing_client["reset_pending"] == 1:
+                    pending_reset_client = existing_client
+                    msg = "Admini ka dërguar rivendosje të passwordit. Ju lutem shënoni passwordin e ri."
+                    msg_type = "ok"
+                elif check_password_hash(existing_client["password_hash"], raw_password):
+                    session.permanent = True
+                    session["client_logged_in"] = True
+                    session["client_id"] = existing_client["id"]
+                    session["client_contact"] = existing_client["contact_value"]
+                    session["client_contact_type"] = existing_client["contact_type"]
+                    session["client_name"] = existing_client["full_name"] or existing_client["contact_value"]
+                    session["client_phone"] = existing_client["client_phone"] or ""
+                    msg = f"Mirësevini, {existing_client['contact_value']}! Jeni të kyçur në llogarinë tuaj."
+                    msg_type = "ok"
+                else:
+                    msg = "Passwordi është i pasaktë."
+                    msg_type = "err"
+            active_tab = "book"
+
+        elif post_mode == "client_register_only":
+            raw_contact = request.form.get("reg_contact", "").strip()
+            raw_password = request.form.get("reg_password", "")
+            full_name_in = request.form.get("reg_full_name", "").strip()
+            phone_in = request.form.get("reg_phone", "").strip()
             c_type, c_val = normalize_contact_identifier(raw_contact)
 
             if not c_val or len(raw_password) < 4:
                 msg = "Ju lutem shkruani Email-in ose Instagram-in dhe një password (të paktën 4 karaktere)."
                 msg_type = "err"
             else:
-                cur.execute("SELECT * FROM clients WHERE contact_value = ?", (c_val,))
+                cur.execute("SELECT * FROM clients WHERE LOWER(contact_value) = ?", (c_val.lower(),))
                 existing_client = cur.fetchone()
                 if existing_client:
-                    if existing_client["reset_pending"] == 1:
-                        pending_reset_client = existing_client
-                        msg = "Admini ka dërguar rivendosje të passwordit. Ju lutem shënoni passwordin e ri."
-                        msg_type = "ok"
-                    elif check_password_hash(existing_client["password_hash"], raw_password):
-                        session.permanent = True
-                        session["client_logged_in"] = True
-                        session["client_id"] = existing_client["id"]
-                        session["client_contact"] = existing_client["contact_value"]
-                        session["client_contact_type"] = existing_client["contact_type"]
-                        session["client_name"] = existing_client["full_name"] or existing_client["contact_value"]
-                        session["client_phone"] = existing_client["client_phone"] or ""
-                        msg = f"Mirësevini, {existing_client['contact_value']}! Jeni të kyçur në llogarinë tuaj."
-                        msg_type = "ok"
-                    else:
-                        msg = "Passwordi është i pasaktë. Nëse e keni harruar, kontaktoni adminin për 'Refresko Password'."
-                        msg_type = "err"
+                    msg = f"Ky kontakt ({c_val}) është tashmë i regjistruar. Përdorni opsionin 'Kyçje (Ekzistues)'."
+                    msg_type = "err"
                 else:
                     now_iso = datetime.now().isoformat()
                     display_name = full_name_in or c_val
                     cur.execute(
                         """
-                        INSERT INTO clients (full_name, contact_type, contact_value, client_phone, password_hash, reset_pending, reset_token, reset_sent_via, created_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?, 0, '', '', ?, ?)
+                        INSERT INTO clients (full_name, contact_type, contact_value, client_phone, password_hash, reset_pending, reset_token, reset_sent_via, is_blocked, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, 0, '', '', 0, ?, ?)
                         """,
                         (display_name, c_type, c_val, phone_in, generate_password_hash(raw_password), now_iso, now_iso),
                     )
@@ -2538,7 +2624,7 @@ def index():
                     session["client_contact_type"] = c_type
                     session["client_name"] = display_name
                     session["client_phone"] = phone_in
-                    msg = f"Llogaria u regjistrua dhe u kyçët me {c_val}!"
+                    msg = f"Llogaria e re u regjistrua dhe u kyçët me {c_val}!"
                     msg_type = "ok"
             active_tab = "book"
 
@@ -2595,8 +2681,16 @@ def index():
 
             cur.execute("SELECT * FROM services WHERE id = ?", (service_id,))
             svc = cur.fetchone()
+            blocked_client_row = None
+            if norm_contact_book:
+                cur.execute("SELECT id, is_blocked FROM clients WHERE LOWER(contact_value) = ?", (norm_contact_book.lower(),))
+                blocked_client_row = cur.fetchone()
 
-            if not (norm_contact_book or client_name) or not client_phone or not svc or not appt_date or not start_time:
+            if blocked_client_row and blocked_client_row["is_blocked"] == 1:
+                msg = "Llogaria juaj është e bllokuar nga salloni. Rezervimi nuk mund të kryhet."
+                msg_type = "err"
+                active_tab = "book"
+            elif not (norm_contact_book or client_name) or not client_phone or not svc or not appt_date or not start_time:
                 msg = "Ju lutem plotësoni të gjitha fushat e detyrueshme dhe zgjidhni një orar."
                 msg_type = "err"
                 active_tab = "book"
@@ -2701,7 +2795,7 @@ def index():
             st = ca["status"]
             b_cls = "b-ok" if st == "Konfirmuar" else ("b-can" if st == "Anuluar" else "b-wait")
             items += f"""
-            <div style="display:flex; justify-content:space-between; align-items:center; padding:7px 0; border-bottom:1px solid var(--border); font-size:0.78rem;">
+            <div data-appt-id="{ca['id']}" style="display:flex; justify-content:space-between; align-items:center; padding:7px 0; border-bottom:1px solid var(--border); font-size:0.78rem;">
               <div>
                 <b>{ca['service_name'] or 'Trajtim'}</b><br>
                 <span style="color:var(--muted);">📅 {ca['appt_date']} • ⏰ {ca['start_time']}</span>
@@ -2747,8 +2841,15 @@ def index():
     if is_client_logged_in:
         client_login_card = f"""
         <div class="card-3d" style="padding:10px 12px; background:#fff9fb;">
-          <div style="font-size:0.78rem; color:var(--vishnje-dark);">
-            <b>👤 Klienti i kyçur:</b> {saved_client_contact}
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px;">
+            <div style="font-size:0.78rem; color:var(--vishnje-dark);">
+              <b>👤 Klienti i kyçur:</b> {saved_client_contact}
+            </div>
+            <form method="POST" style="margin:0;">
+              <input type="hidden" name="post_mode" value="client_logout">
+              <input type="hidden" name="active_tab" value="book">
+              <button type="submit" class="btn-sm-3d btn-del" style="margin:0;">Dil</button>
+            </form>
           </div>
           <div style="font-size:0.7rem; color:var(--muted); margin-top:2px;">
             Njoftimet me zë, vibrim dhe banner janë aktive për statusin e terminit tuaj.
@@ -2758,33 +2859,43 @@ def index():
     else:
         client_login_card = f"""
         <div class="card-3d" style="padding:12px;">
-          <h2>👤 Kyçja / Regjistrimi i Klientit</h2>
-          <p style="margin:0 0 8px; font-size:0.76rem; color:var(--muted);">
-            Kyçuni me <b>Email</b> ose <b>Instagram</b> dhe <b>Password</b>. Pas kyçjes, merrni njoftime automatike kur termini konfirmohet.
-          </p>
-          <form method="POST">
-            <input type="hidden" name="post_mode" value="client_auth">
-            <input type="hidden" name="active_tab" value="book">
+          <h2>👤 Llogaria e Klientit</h2>
+          <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:10px;">
+            <button type="button" id="btnAuthModeLogin" class="tab-btn active" onclick="switchClientAuthMode('login')">🔑 Kyçje (Ekzistues)</button>
+            <button type="button" id="btnAuthModeRegister" class="tab-btn" onclick="switchClientAuthMode('register')">✨ Regjistrim i Ri</button>
+          </div>
 
+          <form method="POST" id="clientLoginForm">
+            <input type="hidden" name="post_mode" value="client_login_only">
+            <input type="hidden" name="active_tab" value="book">
             <label for="auth_contact">Email ose Instagram</label>
             <input type="text" name="auth_contact" id="auth_contact" placeholder="p.sh. sara@email.com ose @sara.beauty" required>
-
             <label for="auth_password">Password</label>
             <input type="password" name="auth_password" id="auth_password" required>
+            <button type="submit" class="btn-3d btn-vishnje-3d" style="width:100%; margin-top:11px; padding:9px 12px; font-size:0.84rem;">
+              Kyçu në Llogari
+            </button>
+          </form>
 
+          <form method="POST" id="clientRegisterForm" style="display:none;">
+            <input type="hidden" name="post_mode" value="client_register_only">
+            <input type="hidden" name="active_tab" value="book">
+            <label for="reg_contact">Email ose Instagram</label>
+            <input type="text" name="reg_contact" id="reg_contact" placeholder="p.sh. sara@email.com ose @sara.beauty" required>
+            <label for="reg_password">Krijo Password (min. 4 karaktere)</label>
+            <input type="password" name="reg_password" id="reg_password" minlength="4" required>
             <div class="row-2">
               <div>
-                <label for="auth_full_name">Emri (opsionale)</label>
-                <input type="text" name="auth_full_name" id="auth_full_name" placeholder="p.sh. Sara Berisha">
+                <label for="reg_full_name">Emri</label>
+                <input type="text" name="reg_full_name" id="reg_full_name" placeholder="p.sh. Sara Berisha">
               </div>
               <div>
-                <label for="auth_phone">Telefoni (opsionale)</label>
-                <input type="tel" name="auth_phone" id="auth_phone" placeholder="+383 44 ...">
+                <label for="reg_phone">Telefoni</label>
+                <input type="tel" name="reg_phone" id="reg_phone" placeholder="+383 44 ...">
               </div>
             </div>
-
             <button type="submit" class="btn-3d btn-vishnje-3d" style="width:100%; margin-top:11px; padding:9px 12px; font-size:0.84rem;">
-              Kyçu / Regjistrohu
+              Regjistro Llogarinë e Re
             </button>
           </form>
         </div>
@@ -2828,7 +2939,7 @@ def index():
             {ig_nav_html}
           </div>
           <div class="header-actions">
-            <a href="{url_for('admin_login')}" class="btn-3d btn-ghost-3d">🔒 Admin</a>
+            <a href="/admin" class="btn-3d btn-ghost-3d">🛡️ Admin</a>
             <a href="{url_for('admin_reset_password')}" class="btn-3d btn-ghost-3d">🔑 Reset password</a>
           </div>
         </div>
@@ -3051,6 +3162,120 @@ def index():
           }});
         }}
 
+        function switchClientAuthMode(mode) {{
+          const loginForm = document.getElementById('clientLoginForm');
+          const regForm = document.getElementById('clientRegisterForm');
+          const bLogin = document.getElementById('btnAuthModeLogin');
+          const bReg = document.getElementById('btnAuthModeRegister');
+          if (!loginForm || !regForm) return;
+          if (mode === 'register') {{
+            loginForm.style.display = 'none';
+            regForm.style.display = 'block';
+            if (bLogin) bLogin.classList.remove('active');
+            if (bReg) bReg.classList.add('active');
+          }} else {{
+            loginForm.style.display = 'block';
+            regForm.style.display = 'none';
+            if (bLogin) bLogin.classList.add('active');
+            if (bReg) bReg.classList.remove('active');
+          }}
+        }}
+
+        function enableSwipeRightToDelete(selector, contactVal) {{
+          document.querySelectorAll(selector).forEach(el => {{
+            let startX = 0, currentX = 0, tracking = false;
+            el.style.touchAction = 'pan-y';
+            el.addEventListener('touchstart', e => {{
+              if (!e.touches || !e.touches.length) return;
+              startX = e.touches[0].clientX;
+              currentX = startX;
+              tracking = true;
+              el.style.transition = 'none';
+            }}, {{ passive: true }});
+            el.addEventListener('touchmove', e => {{
+              if (!tracking || !e.touches || !e.touches.length) return;
+              currentX = e.touches[0].clientX;
+              const dx = currentX - startX;
+              if (dx > 0) {{
+                el.style.transform = `translateX(${{Math.min(dx, 140)}}px)`;
+                el.style.opacity = String(Math.max(0.35, 1 - dx / 220));
+              }}
+            }}, {{ passive: true }});
+            let mouseDown = false;
+            el.addEventListener('mousedown', e => {{
+              if (e.button !== 0 || e.target.closest('button, a, form')) return;
+              mouseDown = true;
+              startX = e.clientX;
+              currentX = startX;
+              el.style.transition = 'none';
+            }});
+            window.addEventListener('mousemove', e => {{
+              if (!mouseDown) return;
+              currentX = e.clientX;
+              const dx = currentX - startX;
+              if (dx > 0) {{
+                el.style.transform = `translateX(${{Math.min(dx, 140)}}px)`;
+                el.style.opacity = String(Math.max(0.35, 1 - dx / 220));
+              }}
+            }});
+            window.addEventListener('mouseup', async () => {{
+              if (!mouseDown) return;
+              mouseDown = false;
+              const dx = currentX - startX;
+              el.style.transition = 'transform 0.2s ease, opacity 0.2s ease';
+              if (dx > 75) {{
+                const apptId = el.getAttribute('data-appt-id');
+                el.style.transform = 'translateX(100%)';
+                el.style.opacity = '0';
+                try {{
+                  const r = await fetch('/api/appointments/swipe-delete', {{
+                    method: 'POST',
+                    headers: {{ 'Content-Type': 'application/json' }},
+                    body: JSON.stringify({{ id: apptId, contact: contactVal || '' }})
+                  }});
+                  const d = await r.json();
+                  if (d.ok) {{
+                    setTimeout(() => el.remove(), 180);
+                    return;
+                  }}
+                }} catch (err) {{}}
+              }}
+              el.style.transform = 'translateX(0)';
+              el.style.opacity = '1';
+            }});
+
+            el.addEventListener('touchend', async () => {{
+              if (!tracking) return;
+              tracking = false;
+              const dx = currentX - startX;
+              el.style.transition = 'transform 0.2s ease, opacity 0.2s ease';
+              if (dx > 75) {{
+                const apptId = el.getAttribute('data-appt-id');
+                el.style.transform = 'translateX(100%)';
+                el.style.opacity = '0';
+                try {{
+                  const r = await fetch('/api/appointments/swipe-delete', {{
+                    method: 'POST',
+                    headers: {{ 'Content-Type': 'application/json' }},
+                    body: JSON.stringify({{ id: apptId, contact: contactVal || '' }})
+                  }});
+                  const d = await r.json();
+                  if (d.ok) {{
+                    setTimeout(() => el.remove(), 180);
+                    return;
+                  }}
+                }} catch (err) {{}}
+              }}
+              el.style.transform = 'translateX(0)';
+              el.style.opacity = '1';
+            }});
+          }});
+        }}
+
+        window.addEventListener('DOMContentLoaded', () => {{
+          enableSwipeRightToDelete('[data-appt-id]', '{saved_client_contact.lower()}');
+        }});
+
         function switchTab(tabName) {{
           try {{ localStorage.setItem('grande_studio_client_tab', tabName); }} catch (e) {{}}
           document.querySelectorAll('.tab-btn').forEach(btn => {{
@@ -3246,7 +3471,7 @@ def admin_login():
               </div>
               <div class="header-mid">{ig_nav_html}</div>
               <div class="header-actions">
-                <a href="{url_for('index')}" class="btn-3d btn-ghost-3d">← Klienti</a>
+                <a href="/?view=client" class="btn-3d btn-ghost-3d">← Klienti</a>
               </div>
             </div>
           </header>
@@ -3294,7 +3519,7 @@ def admin_login():
           </div>
           <div class="header-mid">{ig_nav_html}</div>
           <div class="header-actions">
-            <a href="{url_for('index')}" class="btn-3d btn-ghost-3d">← Klienti</a>
+            <a href="/?view=client" class="btn-3d btn-ghost-3d">← Klienti</a>
             <a href="{url_for('admin_reset_password')}" class="btn-3d btn-ghost-3d">🔑 Reset password</a>
           </div>
         </div>
@@ -3361,7 +3586,7 @@ def admin_reset_password():
           </div>
           <div class="header-mid">{ig_nav_html}</div>
           <div class="header-actions">
-            <a href="{url_for('index')}" class="btn-3d btn-ghost-3d">← Klienti</a>
+            <a href="/?view=client" class="btn-3d btn-ghost-3d">← Klienti</a>
             <a href="{url_for('admin_login')}" class="btn-3d btn-ghost-3d">🔒 Admin</a>
           </div>
         </div>
@@ -3372,7 +3597,7 @@ def admin_reset_password():
           <h2>Reset Password në Email</h2>
           <form method="POST">
             <label for="reset_email">Emaili i Regjistruar</label>
-            <input type="email" name="reset_email" id="reset_email" required>
+            <input type="email" name="reset_email" id="reset_email" value="{acc['email']}" required>
             <button type="submit" class="btn-3d btn-vishnje-3d" style="width:100%; margin-top:14px;">Dërgo Fjalëkalimin e Ri në Email</button>
           </form>
         </div>
@@ -3388,8 +3613,31 @@ def admin_logout():
 
 
 @app.route("/admin", methods=["GET", "POST"])
-@admin_required
 def admin_panel():
+    init_db()
+    if not session.get("admin_logged_in"):
+        client_contact = (session.get("client_contact") or "").strip().lower()
+        adm_login_url = url_for("admin_login")
+        idx_url = url_for("index")
+        login_btn = "" if client_contact else f'<a class="btn btn-primary" href="{adm_login_url}">Kyçu si Admin</a>'
+        denied_html = (
+            "<!doctype html><html lang=\"sq\"><head><meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+            "<title>Qasja e Kufizuar — Grande Studio</title>"
+            "<style>body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;"
+            "background:linear-gradient(135deg,#2b0714,#5c102a);color:#fff;font-family:-apple-system,BlinkMacSystemFont,sans-serif;padding:20px}"
+            ".box{max-width:440px;width:100%;background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.18);"
+            "border-radius:18px;padding:28px 24px;text-align:center;box-shadow:0 18px 45px rgba(0,0,0,0.35)}"
+            "h2{margin:0 0 12px;font-size:20px}p{margin:0 0 20px;line-height:1.5;color:#ffe6ee;font-size:15px}"
+            ".btns{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}"
+            "a.btn{display:inline-block;padding:11px 18px;border-radius:10px;text-decoration:none;font-weight:700;font-size:14px}"
+            ".btn-primary{background:#e11d48;color:#fff}.btn-sec{background:rgba(255,255,255,0.16);color:#fff}</style></head>"
+            f"<body><div class=\"box\"><h2>Qasja e Kufizuar</h2>"
+            "<p>Kërkojmë ndjesë, nuk keni të drejt administratori ne kete faqe</p>"
+            f"<div class=\"btns\"><a class=\"btn btn-sec\" href=\"{idx_url}\">Kthehu te Klienti</a>{login_btn}</div>"
+            "</div></body></html>"
+        )
+        return Response(denied_html, status=403, mimetype="text/html")
     init_db()
     acc = get_admin_account()
     if acc is None:
@@ -3575,6 +3823,87 @@ def admin_panel():
 
                 feedback_msg = f"Termini u {new_status.lower()} dhe klienti u njoftua!"
 
+        elif action == "toggle_block_client":
+            client_id = request.form.get("client_id", type=int)
+            show_clients_modal = True
+            if client_id:
+                cur.execute("SELECT id, contact_value, is_blocked FROM clients WHERE id = ?", (client_id,))
+                cli = cur.fetchone()
+                if cli:
+                    new_blk = 0 if cli["is_blocked"] else 1
+                    cur.execute(
+                        "UPDATE clients SET is_blocked = ?, updated_at = ? WHERE id = ?",
+                        (new_blk, datetime.now().isoformat(), client_id),
+                    )
+                    conn.commit()
+                    feedback_msg = (
+                        f"Klienti {cli['contact_value']} u bllokua dhe u çkyç automatikisht."
+                        if new_blk == 1
+                        else f"Klienti {cli['contact_value']} u zhbllokua."
+                    )
+                    feedback_type = "ok"
+
+        elif action == "delete_client_account":
+            client_id = request.form.get("client_id", type=int)
+            show_clients_modal = True
+            if client_id:
+                cur.execute("SELECT id, contact_value FROM clients WHERE id = ?", (client_id,))
+                cli = cur.fetchone()
+                if cli:
+                    cur.execute("DELETE FROM clients WHERE id = ?", (client_id,))
+                    conn.commit()
+                    feedback_msg = f"Llogaria e klientit {cli['contact_value']} u fshi."
+                    feedback_type = "ok"
+
+        elif action == "add_closed_day":
+            c_date = (request.form.get("closed_date") or "").strip()
+            c_reason = (request.form.get("closed_reason") or "Ditë pushimi / Festë").strip()
+            if c_date:
+                cur.execute(
+                    """
+                    INSERT INTO closed_days (closed_date, reason, created_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(closed_date) DO UPDATE SET reason = excluded.reason
+                    """,
+                    (c_date, c_reason, datetime.now().isoformat()),
+                )
+                conn.commit()
+                feedback_msg = f"Data {c_date} u shënua si ditë pushimi ({c_reason})."
+                feedback_type = "ok"
+
+        elif action == "remove_closed_day":
+            c_id = request.form.get("closed_day_id", type=int)
+            if c_id:
+                cur.execute("DELETE FROM closed_days WHERE id = ?", (c_id,))
+                conn.commit()
+                feedback_msg = "Dita e pushimit u hoq."
+                feedback_type = "ok"
+
+        elif action == "add_closed_slot":
+            cs_date = (request.form.get("closed_slot_date") or today_str).strip()
+            cs_start = (request.form.get("closed_slot_start") or "12:00").strip()
+            cs_end = (request.form.get("closed_slot_end") or "13:00").strip()
+            cs_reason = (request.form.get("closed_slot_reason") or "Orar i mbyllur").strip()
+            if cs_date and cs_start and cs_end:
+                cur.execute(
+                    """
+                    INSERT INTO closed_slots (closed_date, start_time, end_time, reason, created_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (cs_date, cs_start, cs_end, cs_reason, datetime.now().isoformat()),
+                )
+                conn.commit()
+                feedback_msg = f"Orari {cs_start}-{cs_end} më {cs_date} u mbyll."
+                feedback_type = "ok"
+
+        elif action == "remove_closed_slot":
+            cs_id = request.form.get("closed_slot_id", type=int)
+            if cs_id:
+                cur.execute("DELETE FROM closed_slots WHERE id = ?", (cs_id,))
+                conn.commit()
+                feedback_msg = "Orari i mbyllur u hoq."
+                feedback_type = "ok"
+
         elif action == "delete_appt":
             appt_id = request.form.get("appt_id", type=int)
             if appt_id:
@@ -3606,6 +3935,11 @@ def admin_panel():
     )
     appts = cur.fetchall()
 
+    
+    cur.execute("SELECT * FROM closed_days ORDER BY closed_date ASC")
+    closed_days_rows = cur.fetchall()
+    cur.execute("SELECT * FROM closed_slots ORDER BY closed_date ASC, start_time ASC")
+    closed_slots_rows = cur.fetchall()
     cur.execute("SELECT * FROM services ORDER BY id")
     services = cur.fetchall()
     conn.close()
@@ -3626,13 +3960,31 @@ def admin_panel():
               <div style="font-size:0.72rem; color:var(--muted); margin-top:3px;">
                 Regjistruar: {rc['created_at'][:10]}{phone_txt} {pending_badge}
               </div>
-              <form method="POST" class="refresh-pwd-form" style="display:none; margin-top:8px;" onclick="event.stopPropagation();">
-                <input type="hidden" name="action" value="refresh_client_password">
-                <input type="hidden" name="client_id" value="{rc['id']}">
-                <button type="submit" class="btn-3d btn-vishnje-3d" style="width:100%; padding:7px 10px; font-size:0.78rem;">
-                  🔄 Refresko Password
-                </button>
-              </form>
+              <div class="refresh-pwd-form" style="display:none; margin-top:8px;" onclick="event.stopPropagation();">
+                <form method="POST" style="margin-bottom:6px;">
+                  <input type="hidden" name="action" value="refresh_client_password">
+                  <input type="hidden" name="client_id" value="{rc['id']}">
+                  <button type="submit" class="btn-3d btn-vishnje-3d" style="width:100%; padding:7px 10px; font-size:0.78rem;">
+                    🔄 Reseto Passwordin
+                  </button>
+                </form>
+                <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px;">
+                  <form method="POST" style="margin:0;">
+                    <input type="hidden" name="action" value="toggle_block_client">
+                    <input type="hidden" name="client_id" value="{rc['id']}">
+                    <button type="submit" class="btn-sm-3d" style="width:100%; background:#fef3c7; color:#92400e;">
+                      {'🔓 Zhblloko' if rc['is_blocked'] else '🔒 Blloko'}
+                    </button>
+                  </form>
+                  <form method="POST" style="margin:0;">
+                    <input type="hidden" name="action" value="delete_client_account">
+                    <input type="hidden" name="client_id" value="{rc['id']}">
+                    <button type="submit" class="btn-sm-3d btn-del" style="width:100%;">
+                      🗑️ Fshi
+                    </button>
+                  </form>
+                </div>
+              </div>
             </div>
             """
     else:
@@ -3717,7 +4069,7 @@ def admin_panel():
             """
 
         rows_html += f"""
-        <tr class="{row_cls}">
+        <tr class="{row_cls}" data-appt-id="{a['id']}">
           <td>{new_tag}<b>{a["appt_date"]}</b><br>{a["start_time"]}-{a["end_time"]}</td>
           <td><b>{a["client_name"]}</b><br><a href="tel:{a["client_phone"]}" style="color:#6e4e57; text-decoration:none;">{a["client_phone"]}</a></td>
           <td><span class="svc-tag">{a["category"] or "-"}</span><br><b>{a["service_name"] or "-"}</b></td>
@@ -3738,6 +4090,33 @@ def admin_panel():
           </td>
         </tr>
         """
+
+
+    closed_days_list_html = ""
+    for cd in closed_days_rows:
+        closed_days_list_html += f'''
+        <div style="display:flex; justify-content:space-between; align-items:center; padding:6px 0; border-bottom:1px solid var(--border); font-size:0.78rem;">
+          <div><b>📅 {cd['closed_date']}</b> — {cd['reason']}</div>
+          <form method="POST" style="margin:0;">
+            <input type="hidden" name="action" value="remove_closed_day">
+            <input type="hidden" name="closed_day_id" value="{cd['id']}">
+            <button type="submit" class="btn-sm-3d btn-del" style="margin:0;">Hiq</button>
+          </form>
+        </div>
+        '''
+
+    closed_slots_list_html = ""
+    for cs in closed_slots_rows:
+        closed_slots_list_html += f'''
+        <div style="display:flex; justify-content:space-between; align-items:center; padding:6px 0; border-bottom:1px solid var(--border); font-size:0.78rem;">
+          <div><b>⏰ {cs['closed_date']} ({cs['start_time']}-{cs['end_time']})</b> — {cs['reason']}</div>
+          <form method="POST" style="margin:0;">
+            <input type="hidden" name="action" value="remove_closed_slot">
+            <input type="hidden" name="closed_slot_id" value="{cs['id']}">
+            <button type="submit" class="btn-sm-3d btn-del" style="margin:0;">Hiq</button>
+          </form>
+        </div>
+        '''
 
     editable_services_html = ""
     for s in services:
@@ -3828,7 +4207,7 @@ def admin_panel():
           </div>
           <div class="header-mid">{ig_nav_html}</div>
           <div class="header-actions">
-            <a href="{url_for('index')}" class="btn-3d btn-ghost-3d">← Klienti</a>
+            <a href="/?view=client" class="btn-3d btn-ghost-3d">← Klienti</a>
             <a href="{url_for('admin_reset_password')}" class="btn-3d btn-ghost-3d">🔑 Reset password</a>
             <a href="{url_for('admin_logout')}" class="btn-3d btn-ghost-3d">Dil</a>
           </div>
@@ -3839,6 +4218,10 @@ def admin_panel():
         {alert_html}
 
         <div class="card-3d" style="padding:11px 12px; background:#fff9fb;">
+          <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
+            <a href="/?view=client" class="btn-3d btn-ghost-3d" style="color:var(--vishnje); border-color:#e2c2ca; background:#fff; padding:6px 10px;">← Kalo te Klienti</a>
+            <span style="font-size:0.72rem; color:var(--muted);">Pamja: <b>Admin</b></span>
+          </div>
           <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
             <div style="font-size:0.74rem; font-weight:700; color:var(--vishnje);">
               <span id="notifStatusPill" class="notif-status-pill">🔔 Njoftimet &amp; Zëri Aktive</span>
