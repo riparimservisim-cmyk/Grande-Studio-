@@ -43,7 +43,26 @@ IG_WEB_URL = f"https://www.instagram.com/{IG_USERNAME}/"
 IG_APP_URL = f"instagram://user?username={IG_USERNAME}"
 
 app = Flask(__name__, static_folder=STATIC_DIR)
-app.secret_key = os.environ.get("SECRET_KEY") or secrets.token_hex(32)
+def _load_secret_key() -> str:
+    env_key = os.environ.get("SECRET_KEY")
+    if env_key:
+        return env_key
+    key_path = os.path.join(DATA_DIR, "secret_key.txt")
+    try:
+        if os.path.exists(key_path):
+            with open(key_path, "r", encoding="utf-8") as f:
+                val = f.read().strip()
+                if val:
+                    return val
+        val = secrets.token_hex(32)
+        with open(key_path, "w", encoding="utf-8") as f:
+            f.write(val)
+        return val
+    except Exception:
+        return secrets.token_hex(32)
+
+
+app.secret_key = _load_secret_key()
 app.permanent_session_lifetime = timedelta(days=3650)
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
@@ -91,8 +110,6 @@ def publish_realtime_event(target_role: str, payload: dict, client_contact: str 
         else:
             norm = (client_contact or "").strip().lower()
             targets = list(CLIENT_SSE_SUBSCRIBERS.get(norm, []))
-            if "" in CLIENT_SSE_SUBSCRIBERS and norm != "":
-                targets.extend(CLIENT_SSE_SUBSCRIBERS[""])
             for q in targets:
                 try:
                     q.put_nowait(msg)
@@ -106,8 +123,15 @@ def run_async_push(fn, *args, **kwargs) -> None:
     t.start()
 
 
+VAPID_SUBJECT = os.environ.get("VAPID_SUBJECT", "mailto:grandestudio.admin@gmail.com")
+
+
 def get_vapid_keys() -> dict:
     """Gjeneron ose ngarkon çelësat VAPID për Web Push Notifications."""
+    env_priv = (os.environ.get("VAPID_PRIVATE_KEY") or "").replace("\\n", "\n").strip()
+    env_pub = (os.environ.get("VAPID_PUBLIC_KEY") or "").strip()
+    if env_priv and env_pub:
+        return {"private_key": env_priv, "public_key": env_pub}
     if os.path.exists(VAPID_KEYS_PATH):
         try:
             with open(VAPID_KEYS_PATH, "r", encoding="utf-8") as f:
@@ -158,9 +182,77 @@ def clear_failed_login(client_ip: str) -> None:
     FAILED_LOGIN_TRACKER.pop(client_ip, None)
 
 
+def _remove_solid_white_background(img: "Image.Image") -> "Image.Image":
+    """Heq sfondin e bardhë ose pothuajse të bardhë nga një imazh PNG/JPG duke ruajtur transparencën dhe skajet."""
+    rgba = img.convert("RGBA")
+    px = rgba.load()
+    w, h = rgba.size
+
+    # Kontrollo nëse imazhi ka tashmë transparencë të dukshme
+    transparent_pixels = 0
+    sample_step = max(1, (w * h) // 4000)
+    sampled = 0
+    for y in range(0, h, max(1, h // 60)):
+        for x in range(0, w, max(1, w // 60)):
+            sampled += 1
+            if px[x, y][3] < 245:
+                transparent_pixels += 1
+    if sampled > 0 and (transparent_pixels / sampled) > 0.08:
+        return rgba
+
+    # Pastro sfondin e bardhë duke llogaritur alfa të butë bazuar në ndriçimin e piksellit
+    for y in range(h):
+        for x in range(w):
+            r, g, b, a = px[x, y]
+            if a == 0:
+                continue
+            min_c = min(r, g, b)
+            max_c = max(r, g, b)
+            # Nëse është nuancë shumë e bardhë / e çelët pa ngjyrë të ngopur
+            if min_c >= 238 and (max_c - min_c) <= 18:
+                px[x, y] = (r, g, b, 0)
+            elif min_c >= 210 and (max_c - min_c) <= 22:
+                alpha_factor = max(0.0, min(1.0, (238 - min_c) / 28.0))
+                px[x, y] = (r, g, b, int(a * alpha_factor))
+    return rgba
+
+
 def prepare_clean_nails_asset() -> str | None:
     clean_path = os.path.join(STATIC_DIR, "thonjet_clean.png")
-    if os.path.exists(clean_path):
+    custom_png_candidates = [
+        os.path.join(STATIC_DIR, "logo_grande.png"),
+        os.path.join(BASE_DIR, "logo_grande.png"),
+        os.path.join(STATIC_DIR, "thonjet_logo.png"),
+        os.path.join(BASE_DIR, "thonjet_logo.png"),
+    ]
+    custom_png = next((p for p in custom_png_candidates if os.path.exists(p)), None)
+
+    if custom_png and HAS_PIL:
+        try:
+            img = Image.open(custom_png).convert("RGBA")
+            img = _remove_solid_white_background(img)
+            bbox = img.getbbox()
+            if bbox:
+                img = img.crop(bbox)
+            img.thumbnail((480, 260), Image.Resampling.LANCZOS)
+            img.save(clean_path, "PNG")
+            return "/static/thonjet_clean.png"
+        except Exception:
+            pass
+
+    if os.path.exists(clean_path) and HAS_PIL:
+        try:
+            img = Image.open(clean_path).convert("RGBA")
+            cleaned = _remove_solid_white_background(img)
+            bbox = cleaned.getbbox()
+            if bbox:
+                cleaned = cleaned.crop(bbox)
+            cleaned.thumbnail((480, 260), Image.Resampling.LANCZOS)
+            cleaned.save(clean_path, "PNG")
+            return "/static/thonjet_clean.png"
+        except Exception:
+            return "/static/thonjet_clean.png"
+    elif os.path.exists(clean_path):
         return "/static/thonjet_clean.png"
 
     candidates = [
@@ -182,7 +274,11 @@ def prepare_clean_nails_asset() -> str | None:
     if HAS_PIL:
         try:
             img = Image.open(src_file).convert("RGBA")
-            img.thumbnail((320, 320), Image.Resampling.LANCZOS)
+            img = _remove_solid_white_background(img)
+            bbox = img.getbbox()
+            if bbox:
+                img = img.crop(bbox)
+            img.thumbnail((480, 260), Image.Resampling.LANCZOS)
             img.save(clean_path, "PNG")
             return "/static/thonjet_clean.png"
         except Exception:
@@ -571,6 +667,11 @@ def dispatch_web_push(subs: list[sqlite3.Row], payload_dict: dict, target_label:
     payload = json.dumps(payload_dict, ensure_ascii=False)
     dead_ids = []
     sent_count = 0
+    try:
+        vapid_obj = Vapid.from_pem(vapid["private_key"].encode("utf-8"))
+    except Exception as ex:
+        print(f"[WEBPUSH:{target_label}] Çelësi privat VAPID është i pavlefshëm: {ex}")
+        return 0
 
     for sub in subs:
         try:
@@ -581,13 +682,10 @@ def dispatch_web_push(subs: list[sqlite3.Row], payload_dict: dict, target_label:
             webpush(
                 subscription_info=sub_info,
                 data=payload,
-                vapid_private_key=vapid["private_key"],
-                vapid_claims={"sub": "mailto:admin@grandestudio.local"},
+                vapid_private_key=vapid_obj,
+                vapid_claims={"sub": VAPID_SUBJECT},
                 ttl=86400,
-                headers={
-                    "Urgency": "high",
-                    "Topic": str(payload_dict.get("tag", "grande-studio"))[:32],
-                },
+                headers={"Urgency": "high"},
             )
             sent_count += 1
             print(f"[WEBPUSH:{target_label}] U dërgua me sukses tek sub_id={sub['id']} ({endpoint[:45]}...)")
@@ -683,16 +781,12 @@ def send_push_to_client(
         cur = conn.cursor()
         if norm_contact:
             cur.execute(
-                "SELECT id, subscription_json FROM push_subscriptions WHERE role = 'client' AND (LOWER(client_contact) = ? OR client_contact = '')",
+                "SELECT id, subscription_json FROM push_subscriptions WHERE role = 'client' AND LOWER(client_contact) = ?",
                 (norm_contact,),
             )
             subs = cur.fetchall()
-            if not subs:
-                cur.execute("SELECT id, subscription_json FROM push_subscriptions WHERE role = 'client' ORDER BY id DESC LIMIT 10")
-                subs = cur.fetchall()
         else:
-            cur.execute("SELECT id, subscription_json FROM push_subscriptions WHERE role = 'client'")
-            subs = cur.fetchall()
+            subs = []
         conn.close()
         dispatch_web_push(subs, payload)
 
@@ -845,7 +939,7 @@ def get_banner_artwork_html() -> str:
     else:
         nails_bottom_html = """
         <svg class="nails-banner-bottom" viewBox="0 0 210 68" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-          <text x="8" y="34" fill="#f276e0" font-size="16" font-weight="900" letter-spacing="0.5">GRANDE STUDIO</text>
+          <text x="8" y="34" fill="#ff7ae8" font-size="16" font-weight="900" letter-spacing="0.5">GRANDE STUDIO</text>
           <text x="8" y="52" fill="#ffffff" font-size="9.5" font-weight="800" letter-spacing="1.1">NAILS - BEAUTY - CARE</text>
         </svg>
         """
@@ -1159,16 +1253,16 @@ BASE_STYLE = """
     margin-bottom: 13px;
     position: relative;
     overflow: hidden;
-    min-height: 184px;
+    min-height: 192px;
     box-shadow: 0 5px 0 var(--vishnje-dark), 0 12px 22px rgba(114, 9, 29, 0.22);
   }
 
   .ig-banner-avatar {
     position: absolute;
-    right: 26px;
+    right: 36px;
     top: 8px;
-    width: 72px;
-    height: 72px;
+    width: 66px;
+    height: 66px;
     border-radius: 50%;
     object-fit: cover;
     border: 2px solid rgba(255, 255, 255, 0.88);
@@ -1189,14 +1283,19 @@ BASE_STYLE = """
 
   .nails-banner-bottom {
     position: absolute;
-    right: 2px;
-    bottom: 18px;
-    width: 158px;
-    max-width: 44%;
-    height: auto;
+    right: 4px;
+    bottom: 8px;
+    width: 192px;
+    max-width: 52%;
+    max-height: 112px;
+    object-fit: contain;
+    background: transparent !important;
+    border: none !important;
+    border-radius: 0 !important;
+    box-shadow: none !important;
     pointer-events: none;
     opacity: 1;
-    filter: drop-shadow(0 2px 6px rgba(18, 0, 4, 0.9));
+    filter: drop-shadow(0 0 8px rgba(255, 195, 235, 0.35)) drop-shadow(0 3px 8px rgba(12, 0, 3, 0.92));
     z-index: 1;
   }
 
@@ -1215,7 +1314,7 @@ BASE_STYLE = """
     font-size: 0.76rem;
     color: #ffffff;
     line-height: 1.38;
-    max-width: 56%;
+    max-width: 54%;
     text-shadow: 0 1px 5px rgba(25, 1, 5, 0.92);
   }
 
@@ -1231,7 +1330,7 @@ BASE_STYLE = """
   .pillar-pill {
     position: relative;
     z-index: 4;
-    background: rgba(42, 2, 10, 0.86);
+    background: rgba(42, 2, 10, 0.88);
     border: 1px solid rgba(255, 255, 255, 0.55);
     padding: 4px 8px;
     border-radius: 999px;
@@ -1788,22 +1887,35 @@ def render_iphone_shell(
               const keyRes = await fetch('/api/push/public-key');
               const keyData = await keyRes.json();
               if (keyData.publicKey) {{
-                const existingSub = await reg.pushManager.getSubscription();
-                const sub = existingSub || await reg.pushManager.subscribe({{
-                  userVisibleOnly: true,
-                  applicationServerKey: urlBase64ToUint8Array(keyData.publicKey)
-                }});
+                const appKey = urlBase64ToUint8Array(keyData.publicKey);
+                let sub = await reg.pushManager.getSubscription();
+                if (sub) {{
+                  try {{
+                    const cur = sub.options && sub.options.applicationServerKey ? new Uint8Array(sub.options.applicationServerKey) : null;
+                    if (cur && (cur.length !== appKey.length || cur.some((v, i) => v !== appKey[i]))) {{
+                      await sub.unsubscribe();
+                      sub = null;
+                    }}
+                  }} catch (e) {{}}
+                }}
+                if (!sub) {{
+                  sub = await reg.pushManager.subscribe({{
+                    userVisibleOnly: true,
+                    applicationServerKey: appKey
+                  }});
+                }}
                 const subJson = sub.toJSON ? sub.toJSON() : JSON.parse(JSON.stringify(sub));
                 subJson.role = PUSH_SUB_ROLE;
                 subJson.client_contact = (overrideContact || PUSH_CLIENT_CONTACT || localStorage.getItem('gs_client_contact') || '').toLowerCase();
                 await fetch('/api/push/subscribe', {{
                   method: 'POST',
                   headers: {{ 'Content-Type': 'application/json' }},
+                  credentials: 'same-origin',
                   body: JSON.stringify(subJson)
                 }}).catch(() => {{}});
               }}
             }}
-          }} catch (e) {{}}
+          }} catch (e) {{ console.warn('Push subscribe failed', e); }}
         }}
 
         async function autoEnableNotificationsAndPush(overrideContact, forcePrompt) {{
@@ -1839,7 +1951,7 @@ def render_iphone_shell(
           return false;
         }}
 
-        function handleIncomingRealtimePayload(p) {{
+        function handleIncomingRealtimePayload(p, fromServiceWorker) {{
           if (!p) return;
           const evKey = `${{p.type || 'ev'}}_${{p.appt_id || ''}}_${{p.status || ''}}_${{p.timestamp || ''}}`;
           if (p.appt_id && SEEN_EVENT_IDS.has(`${{p.type}}_${{p.appt_id}}_${{p.status || ''}}`)) {{
@@ -1854,12 +1966,14 @@ def render_iphone_shell(
           const htmlBody = `<b>${{p.title || 'Njoftim — Grande Studio'}}</b><br>${{p.body || ''}}`;
           showInAppLockBanner(p.title, htmlBody, p.appt_id || null, isAdm);
 
-          showSystemBannerFromPage(
-            p.title || 'Grande Studio',
-            p.body || 'Njoftim i ri',
-            p.tag || evKey,
-            p.url || (isAdm ? '/admin' : '/')
-          );
+          if (!fromServiceWorker && document.hidden) {{
+            showSystemBannerFromPage(
+              p.title || 'Grande Studio',
+              p.body || 'Njoftim i ri',
+              p.tag || evKey,
+              p.url || (isAdm ? '/admin' : '/')
+            );
+          }}
         }}
 
         function connectRealtimeEventStream() {{
@@ -1913,7 +2027,7 @@ def render_iphone_shell(
 
           navigator.serviceWorker.addEventListener('message', (event) => {{
             if (event.data && event.data.type === 'GS_PUSH_RECEIVED') {{
-              handleIncomingRealtimePayload(event.data.payload || {{}});
+              handleIncomingRealtimePayload(event.data.payload || {{}}, true);
             }}
           }});
 
@@ -1990,8 +2104,83 @@ def render_iphone_shell(
           }}, 650);
         }}
 
+        function showNotifPermissionPrompt() {{
+          try {{
+            if (CURRENT_ROLE !== 'admin' && CURRENT_ROLE !== 'client_logged_in') return;
+            if (document.getElementById('notifPermOverlay')) return;
+            const isIOSDev = /iPad|iPhone|iPod/.test(navigator.userAgent) && !window.MSStream;
+            const standalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true;
+            let mode = null;
+            if (!('Notification' in window)) {{
+              mode = (isIOSDev && !standalone) ? 'ios_install' : null;
+            }} else if (Notification.permission === 'default') {{
+              mode = 'ask';
+            }} else if (Notification.permission === 'denied') {{
+              mode = 'denied';
+            }}
+            if (!mode) return;
+            const seenKey = 'gs_perm_prompt_seen_' + mode + '_' + CURRENT_ROLE;
+            if (mode !== 'ask') {{
+              try {{ if (sessionStorage.getItem(seenKey) === '1') return; sessionStorage.setItem(seenKey, '1'); }} catch (e) {{}}
+            }}
+
+            const titles = {{
+              ask: '🔔 Lejo njoftimet',
+              denied: '🔕 Njoftimet janë të bllokuara',
+              ios_install: '📲 Shto aplikacionin në ekran'
+            }};
+            const bodies = {{
+              ask: CURRENT_ROLE === 'admin'
+                ? 'Për të marrë menjëherë çdo rezervim të ri (edhe kur aplikacioni është i mbyllur ose telefoni është i kyçur), shtypni <b>Lejo</b> dhe pastaj <b>Allow</b> në dritaren e telefonit.'
+                : 'Për të marrë njoftim sapo termini juaj konfirmohet ose anulohet (edhe kur aplikacioni është i mbyllur), shtypni <b>Lejo</b> dhe pastaj <b>Allow</b> në dritaren e telefonit.',
+              denied: 'Për t\u2019i aktivizuar: hapni cilësimet e shfletuesit ose të telefonit për këtë aplikacion → <b>Njoftimet</b> → <b>Lejo</b>, pastaj rihapeni aplikacionin.',
+              ios_install: 'Në iPhone njoftimet punojnë vetëm nga aplikacioni i instaluar. Shtypni <b>Share</b> → <b>Add to Home Screen</b>, hapeni nga ikona dhe pastaj lejoni njoftimet.'
+            }};
+
+            const ov = document.createElement('div');
+            ov.id = 'notifPermOverlay';
+            ov.className = 'modal-overlay';
+            ov.style.zIndex = '10000';
+            ov.innerHTML =
+              '<div class="modal-card">' +
+              '<div style="font-size:1.05rem; font-weight:800; color:#72091d; margin-bottom:8px;">' + titles[mode] + '</div>' +
+              '<p style="margin:0 0 14px; font-size:0.84rem; line-height:1.5; color:#6e4e57;">' + bodies[mode] + '</p>' +
+              (mode === 'ask'
+                ? '<button type="button" id="notifPermAllowBtn" class="btn-3d btn-vishnje-3d" style="width:100%; padding:12px;">✅ Lejo njoftimet</button>' +
+                  '<button type="button" id="notifPermLaterBtn" class="btn-3d btn-ghost-3d" style="width:100%; margin-top:8px; color:#72091d; background:#fff; border-color:#e2c2ca;">Më vonë</button>'
+                : '<button type="button" id="notifPermLaterBtn" class="btn-3d btn-vishnje-3d" style="width:100%; padding:11px;">E kuptova</button>') +
+              '</div>';
+            document.body.appendChild(ov);
+
+            const closeOv = () => {{ if (ov.parentNode) ov.parentNode.removeChild(ov); }};
+            const laterBtn = document.getElementById('notifPermLaterBtn');
+            if (laterBtn) laterBtn.addEventListener('click', closeOv);
+            const allowBtn = document.getElementById('notifPermAllowBtn');
+            if (allowBtn) allowBtn.addEventListener('click', async () => {{
+              unlockAudioContext();
+              markDeviceNotifSetupDone();
+              closeOv();
+              await autoEnableNotificationsAndPush('', true);
+              if (Notification.permission === 'granted') {{
+                triggerLockScreenAlertFeedback([200, 100, 200]);
+              }}
+            }});
+          }} catch (e) {{}}
+        }}
+
+        window.addEventListener('DOMContentLoaded', () => {{
+          setTimeout(showNotifPermissionPrompt, 700);
+        }});
+
         document.addEventListener('pointerdown', function() {{
           unlockAudioContext();
+          if (CURRENT_ROLE === 'admin' || CURRENT_ROLE === 'client_logged_in') {{
+            if ('Notification' in window && Notification.permission === 'granted') {{
+              markDeviceNotifSetupDone();
+              syncPushSubscriptionOnly();
+            }}
+            return;
+          }}
           if (Notification.permission === 'default' && !isDeviceNotifAlreadySetup()) {{
             markDeviceNotifSetupDone();
             autoEnableNotificationsAndPush('', false);
@@ -2092,7 +2281,7 @@ def manifest():
 @app.route("/sw.js")
 def service_worker():
     js = """
-    const CACHE_NAME = 'grande-studio-v13';
+    const CACHE_NAME = 'grande-studio-v14';
     const CORE_ASSETS = [
       '/',
       '/manifest.json',
@@ -2228,6 +2417,7 @@ def service_worker():
         event.waitUntil(
           fetch('/api/push/action', {
             method: 'POST',
+            credentials: 'same-origin',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ appt_id: apptId, status: newStatus })
           }).then(() => {
@@ -2253,7 +2443,7 @@ def service_worker():
         clients.matchAll({ type: 'window', includeUncontrolled: true }).then(clientList => {
           for (const client of clientList) {
             if ('focus' in client) {
-              client.navigate(targetUrl);
+              try { client.navigate(targetUrl); } catch (e) {}
               return client.focus();
             }
           }
@@ -2272,8 +2462,9 @@ def service_worker():
 @app.route("/api/events/stream")
 def api_events_stream():
     """Server-Sent Events (SSE) për njoftime të menjëhershme në kohë reale (< 0.2s)."""
-    role = "admin" if (session.get("admin_logged_in") or request.args.get("role") == "admin") else "client"
-    contact = (session.get("client_contact") or request.args.get("contact") or "").strip().lower()
+    role = "admin" if session.get("admin_logged_in") else "client"
+    contact = (session.get("client_contact") or request.args.get("contact") or "").strip()
+    contact = normalize_contact_identifier(contact)[1].lower() if contact else ""
 
     q: queue.Queue = queue.Queue(maxsize=50)
     with SSE_LOCK:
@@ -2324,8 +2515,11 @@ def api_push_subscribe():
     if not data or not data.get("endpoint"):
         return jsonify({"ok": False, "error": "Abonim i pavlefshëm"}), 400
 
-    role = "admin" if (session.get("admin_logged_in") or data.get("role") == "admin") else "client"
-    client_contact = (session.get("client_contact") or data.get("client_contact") or "").strip().lower()
+    role = "admin" if session.get("admin_logged_in") else "client"
+    client_contact = (session.get("client_contact") or data.get("client_contact") or "").strip()
+    client_contact = normalize_contact_identifier(client_contact)[1].lower() if client_contact else ""
+    if role == "admin":
+        client_contact = ""
 
     conn = get_db()
     cur = conn.cursor()
@@ -2352,7 +2546,7 @@ def api_push_subscribe():
 def api_push_test():
     """Dërgon një njoftim testues të menjëhershëm për të verifikuar bannerin, zërin dhe vibrimin."""
     data = request.get_json(silent=True) or {}
-    role = "admin" if (session.get("admin_logged_in") or data.get("role") == "admin") else "client"
+    role = "admin" if session.get("admin_logged_in") else "client"
     contact = (session.get("client_contact") or data.get("client_contact") or "").strip().lower()
 
     if role == "admin":
@@ -2376,6 +2570,8 @@ def api_push_test():
 
 @app.route("/api/push/action", methods=["POST"])
 def api_push_action():
+    if not session.get("admin_logged_in"):
+        return jsonify({"ok": False, "error": "Nuk keni leje"}), 401
     data = request.get_json(silent=True) or {}
     appt_id = data.get("appt_id")
     new_status = data.get("status")
@@ -3426,29 +3622,6 @@ def index():
             const v = clientContactInput.value.trim().toLowerCase();
             try {{ localStorage.setItem('gs_client_contact', v); }} catch (err) {{}}
           }}
-          try {{
-            const fd = new FormData(bookingFormEl);
-            const entries = [];
-            for (const [k, v] of fd.entries()) {{
-              entries.push([k, String(v)]);
-            }}
-            localStorage.setItem(PENDING_BOOKING_KEY, JSON.stringify({{
-              savedAt: Date.now(),
-              fields: entries
-            }}));
-            const params = new URLSearchParams(entries);
-            if (navigator.sendBeacon) {{
-              navigator.sendBeacon('/', new Blob([params.toString()], {{ type: 'application/x-www-form-urlencoded;charset=UTF-8' }}));
-            }}
-            fetch('/', {{
-              method: 'POST',
-              headers: {{ 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' }},
-              body: params.toString(),
-              keepalive: true
-            }}).then(r => {{
-              if (r && r.ok) localStorage.removeItem(PENDING_BOOKING_KEY);
-            }}).catch(() => {{}});
-          }} catch (err) {{}}
         }});
 
         window.addEventListener('online', flushPendingBookingRetry);
